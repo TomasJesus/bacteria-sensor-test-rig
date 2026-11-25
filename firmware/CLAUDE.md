@@ -9,12 +9,15 @@
 
 ## Layout (docs/PLAN.md section 5)
 - `lib/bacteria_sensor/`: PORTABLE module, plain C. `bs_sensor` (LEDs, readings, test sequence
-  state machine, blank), `bs_detect` (pure analysis + decision), `bs_types.h`, `bs_hw.h` (interface).
-- `lib/bs_hw_arduino/`: implements `bs_hw.h` with Arduino + Adafruit AS7341. Pins in `board_pins.h`.
+  state machine, retests, calibration runs, flash record), `bs_detect` (pure analysis + decision),
+  `bs_cal` (pure calibration maths + checks), `bs_types.h`, `bs_hw.h` (interface).
+- `lib/bs_hw_arduino/`: implements `bs_hw.h` with Arduino + Adafruit AS7341 + LittleFS (the
+  calibration table is the file `/cal.bin`, ~9.3 kB). Pins in `board_pins.h`.
 - `lib/bench_link/`: BENCH ONLY, plain C. `bl_parse` (command input), `bl_json` (line writer),
   `bl_app` (protocol commands, busy rules, cycle, stream, auto test, state-change messages).
 - `src/main.cpp`: Arduino glue only (Serial ↔ `bl_app`).
-- `test/`: Unity tests for the native env. `test_bench/fake_hw.c` is a fake `bs_hw.h`.
+- `test/`: Unity tests for the native env. `test_bench/fake_hw.c` is a fake `bs_hw.h` (its fake
+  flash survives `boot()` but not `fake_hw_reset()`).
 - `.pio/` holds build output and downloaded libraries (Adafruit AS7341 + BusIO). Never edit it.
 
 ## Rules

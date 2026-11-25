@@ -5,14 +5,29 @@
  *   reader:  IDLE -> SETTLE (wait after an LED change) -> BUSY (sensor integrating) -> IDLE
  *   job:     NONE, SINGLE (one reading) or SEQ (test sequence: 4 phases x n samples)
  *
+ * A SEQ job can run several sequences back to back:
+ *   SAMPLE: repeats while the result is amber-only, up to max_attempts.
+ *   CAL:    walks the calibration grid: for every gain, for every duty step, cfg.cal.runs
+ *           sequences in clean water with both LEDs at that duty. Each step gives one blue and
+ *           one amber grid point. At the end the grid is checked and saved.
+ *
  * All times use "now - start >= interval", which stays correct when millis() wraps.
  */
 #include "bs_sensor.h"
 
+#include <stddef.h>
 #include <string.h>
 
+#include "bs_cal.h"
 #include "bs_detect.h"
 #include "bs_hw.h"
+
+/* bs_cal_t is also the record in the non-volatile store; "check" covers every byte before it. */
+#define STORE_MAGIC   0x32435342UL /* "BSC2" */
+#define STORE_VERSION 2
+
+/* Compile-time check: the record must fit the store (array size -1 = error). */
+typedef char store_rec_fits[(sizeof(bs_cal_t) <= BS_HW_STORE_MAX) ? 1 : -1];
 
 typedef enum { RD_IDLE, RD_SETTLE, RD_BUSY } rd_state_t;
 typedef enum { JOB_NONE, JOB_SINGLE, JOB_SEQ } job_t;
@@ -31,12 +46,13 @@ static struct {
 
     /* LEDs */
     bs_led_t led;
-    uint8_t  duty_blue;
+    uint8_t  led_duty;        /* duty the lit bank is driven with right now */
+    uint8_t  duty_blue;       /* user settings */
     uint8_t  duty_amber;
     uint32_t led_changed_ms;
 
     /* sensor */
-    uint8_t  gain_index;
+    uint8_t  gain_index;      /* gain in the sensor now (a calibration steps through all) */
     bool     sensor_ok;
     rd_state_t rd;
     uint32_t rd_start_ms;
@@ -52,7 +68,14 @@ static struct {
     uint8_t  phase_sat[BS_NUM_CH];
     bs_measurement_t meas;
 
-    bs_blank_t blank;
+    /* calibration: one table, also the flash record. Rebuilt in place while calibrating;
+       an aborted or failed calibration reloads the old one from flash. */
+    bs_cal_t     cal;
+    bs_cal_acc_t acc_blue;    /* sums of the current grid step */
+    bs_cal_acc_t acc_amber;
+    uint8_t      cal_gain;    /* current grid step */
+    uint8_t      cal_duty;    /* duty step index */
+    uint8_t      user_gain;   /* gain to go back to afterwards */
 
     /* outputs, handed out once */
     bool             reading_ready;
@@ -60,6 +83,11 @@ static struct {
     bool             result_ready;
     bs_measurement_t result_m;
     bs_detection_t   result_d;
+    bool             step_ready;
+    uint8_t          step_gain;
+    uint8_t          step_duty;
+    bool             cal_ready;
+    bs_cal_result_t  cal_out;
     bs_result_t      error_out;
 } s;
 
@@ -72,10 +100,11 @@ static uint8_t duty_of(bs_led_t led)
     return 0;
 }
 
-static void apply_led(bs_led_t led)
+static void apply_led(bs_led_t led, uint8_t duty)
 {
     s.led = led;
-    bs_hw_led_write(led, duty_of(led));
+    s.led_duty = (led == BS_LED_OFF) ? 0 : duty;
+    bs_hw_led_write(led, s.led_duty);
     s.led_changed_ms = bs_hw_millis();
 }
 
@@ -96,16 +125,83 @@ static uint32_t compute_timeout_ms(void)
     return 3UL * 2UL * one_ms + 100UL;
 }
 
+/* ---- non-volatile store ---- */
+
+static uint32_t fnv1a(const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t h = 2166136261UL;
+    size_t i;
+    for (i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 16777619UL;
+    }
+    return h;
+}
+
+/* Save s.cal as it is (call with s.cal zeroed to erase). */
+static bool store_write(void)
+{
+    if (s.cal.valid) {
+        s.cal.magic   = STORE_MAGIC;
+        s.cal.version = STORE_VERSION;
+        s.cal.size    = (uint16_t)sizeof(s.cal);
+    }
+    s.cal.check = fnv1a(&s.cal, offsetof(bs_cal_t, check));
+    return bs_hw_store_save(&s.cal, (uint16_t)sizeof(s.cal));
+}
+
+/* Load the stored calibration into s.cal, or leave s.cal empty if there is no good one. */
+static void store_read(void)
+{
+    bool good = bs_hw_store_load(&s.cal, (uint16_t)sizeof(s.cal))
+        && s.cal.magic == STORE_MAGIC && s.cal.version == STORE_VERSION
+        && s.cal.size == sizeof(s.cal)
+        && s.cal.check == fnv1a(&s.cal, offsetof(bs_cal_t, check))
+        && s.cal.valid && s.cal.fs == bs_get_fs();
+    if (!good) {
+        memset(&s.cal, 0, sizeof(s.cal));
+    }
+}
+
+/* ---- jobs ---- */
+
+static bool calibrating(void)
+{
+    return s.job == JOB_SEQ && s.meas.kind == BS_SEQ_CAL;
+}
+
+/* A calibration stopped early: back to the user's gain and the calibration in flash. */
+static void cancel_calibration(void)
+{
+    s.gain_index = s.user_gain;
+    if (s.sensor_ok) {
+        bs_hw_sensor_set_gain(s.gain_index);
+    }
+    store_read();
+}
+
 static void sensor_failed(bs_result_t err)
 {
     bool was_sequence = (s.job == JOB_SEQ);
+    bool was_cal = calibrating();
     s.sensor_ok = false;
     s.error_out = err;
     s.rd  = RD_IDLE;
     s.job = JOB_NONE;
-    if (was_sequence) {
-        apply_led(BS_LED_OFF);
+    if (was_cal) {
+        cancel_calibration();
     }
+    if (was_sequence) {
+        apply_led(BS_LED_OFF, 0);
+    }
+}
+
+static uint8_t phase_duty(bs_phase_t phase)
+{
+    if (PHASE_LED[phase] == BS_LED_BLUE)  return s.meas.duty_blue;
+    if (PHASE_LED[phase] == BS_LED_AMBER) return s.meas.duty_amber;
+    return 0;
 }
 
 static void begin_phase(void)
@@ -113,27 +209,145 @@ static void begin_phase(void)
     s.samples_done = 0;
     memset(s.sum, 0, sizeof(s.sum));
     memset(s.phase_sat, 0, sizeof(s.phase_sat));
-    apply_led(PHASE_LED[s.phase]);
+    apply_led(PHASE_LED[s.phase], phase_duty(s.phase));
     s.rd = RD_SETTLE;
+}
+
+static void hand_out_result(void)
+{
+    s.result_m = s.meas;
+    s.result_ready = true;
+}
+
+static void end_job(void)
+{
+    apply_led(BS_LED_OFF, 0);
+    s.job = JOB_NONE;
+}
+
+/* Start the next sequence of the same job / grid step (retest or next run). */
+static void next_sequence(void)
+{
+    s.meas.attempt++;
+    s.meas.sat = false;
+    memset(s.meas.phase_sat, 0, sizeof(s.meas.phase_sat));
+    memset(s.meas.raw, 0, sizeof(s.meas.raw));
+    s.phase = BS_PHASE_DARK1;
+    begin_phase();
+}
+
+/* ---- calibration grid ---- */
+
+static bool begin_cal_step(void)
+{
+    uint8_t duty = (uint8_t)((s.cal_duty + 1) * BS_CAL_DUTY_PCT);
+
+    s.gain_index = s.cal_gain;
+    if (!bs_hw_sensor_set_gain(s.gain_index)) {
+        sensor_failed(BS_ERR_SENSOR_TIMEOUT);
+        return false;
+    }
+    s.meas.gain_index = s.cal_gain;
+    s.meas.duty_blue  = duty;
+    s.meas.duty_amber = duty;
+    s.meas.step       = (uint8_t)(s.cal_gain * BS_CAL_DUTY_STEPS + s.cal_duty + 1);
+    s.meas.attempt    = 0; /* next_sequence() makes it 1 */
+    bs_cal_begin(&s.acc_blue);
+    bs_cal_begin(&s.acc_amber);
+    next_sequence();
+    return true;
+}
+
+static void finish_calibration(void)
+{
+    bs_cal_summarize(&s.cal, &s.cal_out);
+    s.cal_out.saved = false;
+    if (s.cal_out.ok) {
+        s.cal.valid = true;
+        s.cal_out.saved = store_write();
+        s.gain_index = s.user_gain;
+        bs_hw_sensor_set_gain(s.gain_index);
+    } else {
+        cancel_calibration(); /* a failed calibration keeps the old one */
+    }
+    s.cal_ready = true;
+    end_job();
+}
+
+/* One calibration run (sequence) finished: add it, then next run / step / done. */
+static void cal_run_done(void)
+{
+    const bs_measurement_t *m = &s.meas;
+    bool sat_b = m->phase_sat[BS_PHASE_DARK1] || m->phase_sat[BS_PHASE_BLUE];
+    bool sat_a = m->phase_sat[BS_PHASE_DARK2] || m->phase_sat[BS_PHASE_AMBER];
+    bs_cal_point_t *pb, *pa;
+    uint8_t d;
+
+    bs_cal_add(&s.acc_blue, m->diff_blue, sat_b, m->raw[BS_PHASE_DARK1][BS_CH_CLEAR]);
+    bs_cal_add(&s.acc_amber, m->diff_amber, sat_a, m->raw[BS_PHASE_DARK2][BS_CH_CLEAR]);
+
+    /* More runs, unless both LEDs already saturate (more runs would not change that). */
+    if (m->attempt < m->attempts_max && !(sat_b && sat_a)) {
+        next_sequence();
+        return;
+    }
+
+    pb = &s.cal.blue[s.cal_gain][s.cal_duty];
+    pa = &s.cal.amber[s.cal_gain][s.cal_duty];
+    bs_cal_finish_point(&s.acc_blue, &s.cfg.cal, m->fs, BS_LED_BLUE, pb);
+    bs_cal_finish_point(&s.acc_amber, &s.cfg.cal, m->fs, BS_LED_AMBER, pa);
+    s.step_gain  = s.cal_gain;
+    s.step_duty  = s.cal_duty;
+    s.step_ready = true;
+
+    if (pb->status == BS_CALPT_SATURATED && pa->status == BS_CALPT_SATURATED) {
+        /* More light saturates too: mark the rest of this gain without measuring. */
+        for (d = (uint8_t)(s.cal_duty + 1); d < BS_CAL_DUTY_STEPS; d++) {
+            s.cal.blue[s.cal_gain][d].status  = BS_CALPT_SATURATED;
+            s.cal.amber[s.cal_gain][d].status = BS_CALPT_SATURATED;
+            s.cal.blue[s.cal_gain][d].skipped  = 1;
+            s.cal.amber[s.cal_gain][d].skipped = 1;
+        }
+        s.cal_duty = BS_CAL_DUTY_STEPS;
+    } else {
+        s.cal_duty++;
+    }
+    if (s.cal_duty >= BS_CAL_DUTY_STEPS) {
+        s.cal_duty = 0;
+        s.cal_gain++;
+    }
+
+    if (s.cal_gain >= BS_NUM_GAINS) {
+        finish_calibration();
+    } else {
+        begin_cal_step();
+    }
 }
 
 static void finish_sequence(uint32_t now)
 {
-    apply_led(BS_LED_OFF);
     s.meas.ms = now;
-    bs_compute_diffs(&s.meas, &s.blank);
+    bs_compute_diffs(&s.meas, &s.cal);
 
-    if (s.meas.kind == BS_SEQ_BLANK) {
-        bs_blank_from_measurement(&s.blank, &s.meas);
+    if (s.meas.kind == BS_SEQ_CAL) {
         memset(&s.result_d, 0, sizeof(s.result_d));
         s.result_d.state = BS_DET_NO_DATA;
-    } else {
-        bs_detect(&s.meas, &s.cfg.detect, &s.result_d);
+        hand_out_result();
+        cal_run_done();
+        return;
     }
 
-    s.result_m = s.meas;
-    s.result_ready = true;
-    s.job = JOB_NONE;
+    bs_detect(&s.meas, &s.cfg.detect, &s.cal, &s.result_d);
+    if (s.result_d.state == BS_DET_UNCERTAIN && s.result_d.reason == BS_REASON_AMBER_ONLY
+        && s.meas.attempt < s.meas.attempts_max) {
+        /* Amber-only is not a final answer: measure again. */
+        s.result_d.state = BS_DET_RETEST;
+        hand_out_result();
+        next_sequence();
+        return;
+    }
+    hand_out_result();
+    end_job();
 }
 
 static void fill_reading(bs_reading_t *r, const uint16_t ch[BS_NUM_CH], uint32_t now)
@@ -145,7 +359,7 @@ static void fill_reading(bs_reading_t *r, const uint16_t ch[BS_NUM_CH], uint32_t
         r->sat[i] = (ch[i] >= fs) ? 1 : 0;
     }
     r->led        = s.led;
-    r->duty       = duty_of(s.led);
+    r->duty       = s.led_duty;
     r->gain_index = s.gain_index;
     r->fs         = fs;
     r->ms         = now;
@@ -189,7 +403,10 @@ static void reading_done(const uint16_t ch[BS_NUM_CH], uint32_t now)
         s.meas.raw[s.phase][i] = avg;
         r.ch[i]  = avg;
         r.sat[i] = s.phase_sat[i];
-        if (s.phase_sat[i]) s.meas.sat = true;
+        if (s.phase_sat[i]) {
+            s.meas.sat = true;
+            s.meas.phase_sat[s.phase] = true;
+        }
     }
     r.from_sequence = true;
     r.phase = s.phase;
@@ -216,6 +433,7 @@ void bs_default_config(bs_config_t *cfg)
     cfg->settle_ms  = 20;
     cfg->samples_per_phase = 4;
     bs_detect_default_cfg(&cfg->detect);
+    bs_cal_default_cfg(&cfg->cal);
 }
 
 bool bs_init(const bs_config_t *cfg)
@@ -223,13 +441,17 @@ bool bs_init(const bs_config_t *cfg)
     memset(&s, 0, sizeof(s));
     s.cfg = *cfg;
     if (s.cfg.samples_per_phase == 0) s.cfg.samples_per_phase = 1;
+    if (s.cfg.detect.max_attempts == 0) s.cfg.detect.max_attempts = 1;
+    if (s.cfg.cal.runs == 0) s.cfg.cal.runs = 1;
     if (s.cfg.gain_index >= BS_NUM_GAINS) s.cfg.gain_index = BS_NUM_GAINS - 1;
     s.duty_blue  = (cfg->duty_blue  > 100) ? 100 : cfg->duty_blue;
     s.duty_amber = (cfg->duty_amber > 100) ? 100 : cfg->duty_amber;
     s.gain_index = s.cfg.gain_index;
     s.rd_timeout_ms = compute_timeout_ms();
 
-    apply_led(BS_LED_OFF);
+    store_read(); /* the grid covers every gain and duty, so settings stay as configured */
+
+    apply_led(BS_LED_OFF, 0);
     s.sensor_ok = bs_hw_sensor_init(s.cfg.atime, s.cfg.astep, s.gain_index);
     return s.sensor_ok;
 }
@@ -277,7 +499,7 @@ bs_result_t bs_set_led(bs_led_t led)
 {
     if (s.job == JOB_SEQ) return BS_ERR_BUSY;
     if (led != BS_LED_OFF && led != BS_LED_BLUE && led != BS_LED_AMBER) return BS_ERR_BAD_ARGUMENT;
-    apply_led(led);
+    apply_led(led, duty_of(led));
     restart_reading();
     return BS_OK;
 }
@@ -294,7 +516,7 @@ bs_result_t bs_set_duty(bs_led_t bank, int pct)
         return BS_ERR_BAD_ARGUMENT;
     }
     if (s.led == bank) {
-        apply_led(bank);
+        apply_led(bank, duty_of(bank));
         restart_reading();
     }
     return BS_OK;
@@ -364,6 +586,8 @@ bs_result_t bs_start_sequence(bs_seq_kind_t kind)
     if (s.job == JOB_SEQ) return BS_ERR_BUSY;
     if (!s.sensor_ok)     return BS_ERR_SENSOR_MISSING;
 
+    if (kind != BS_SEQ_SAMPLE && kind != BS_SEQ_CAL) return BS_ERR_BAD_ARGUMENT;
+
     memset(&s.meas, 0, sizeof(s.meas));
     s.meas.kind       = kind;
     s.meas.gain_index = s.gain_index;
@@ -371,28 +595,56 @@ bs_result_t bs_start_sequence(bs_seq_kind_t kind)
     s.meas.duty_blue  = s.duty_blue;
     s.meas.duty_amber = s.duty_amber;
     s.meas.n          = s.cfg.samples_per_phase;
+    s.job = JOB_SEQ; /* replaces a pending single reading */
 
-    s.job   = JOB_SEQ; /* replaces a pending single reading */
-    s.phase = BS_PHASE_DARK1;
-    begin_phase();
+    if (kind == BS_SEQ_CAL) {
+        /* Rebuild the table in place, starting at the lowest gain and duty. */
+        s.user_gain = s.gain_index;
+        memset(&s.cal, 0, sizeof(s.cal));
+        s.cal.runs = s.cfg.cal.runs;
+        s.cal.fs   = s.meas.fs;
+        s.cal_gain = 0;
+        s.cal_duty = 0;
+        s.meas.attempts_max = s.cfg.cal.runs;
+        s.meas.steps = BS_CAL_STEPS;
+        return begin_cal_step() ? BS_OK : BS_ERR_SENSOR_TIMEOUT;
+    }
+
+    s.meas.attempts_max = s.cfg.detect.max_attempts;
+    s.meas.attempt = 0; /* next_sequence() makes it 1 */
+    next_sequence();
     return BS_OK;
 }
 
 bool bs_sequence_running(void) { return s.job == JOB_SEQ; }
+bool bs_calibrating(void)      { return calibrating(); }
 
 void bs_abort(void)
 {
+    if (calibrating()) {
+        cancel_calibration();
+    }
     s.job = JOB_NONE;
     s.rd  = RD_IDLE;
-    apply_led(BS_LED_OFF);
+    apply_led(BS_LED_OFF, 0);
 }
 
-bool bs_has_blank(void) { return s.blank.valid; }
+bool bs_has_calibration(void) { return s.cal.valid; }
 
-bs_result_t bs_clear_blank(void)
+bool bs_calibration_matches(void)
+{
+    return bs_cal_matches(&s.cal, s.gain_index, s.duty_blue, s.duty_amber, bs_get_fs());
+}
+
+const bs_cal_t *bs_get_calibration(void) { return &s.cal; }
+
+bs_result_t bs_clear_calibration(void)
 {
     if (s.job == JOB_SEQ) return BS_ERR_BUSY;
-    s.blank.valid = false;
+    if (s.cal.valid) {
+        memset(&s.cal, 0, sizeof(s.cal));
+        store_write(); /* record without a valid header: nothing loads at the next boot */
+    }
     return BS_OK;
 }
 
@@ -410,6 +662,23 @@ bool bs_take_result(bs_measurement_t *m, bs_detection_t *d)
     *m = s.result_m;
     *d = s.result_d;
     s.result_ready = false;
+    return true;
+}
+
+bool bs_take_cal_step(uint8_t *gain_index, uint8_t *duty_step)
+{
+    if (!s.step_ready) return false;
+    *gain_index = s.step_gain;
+    *duty_step  = s.step_duty;
+    s.step_ready = false;
+    return true;
+}
+
+bool bs_take_calibration(bs_cal_result_t *out)
+{
+    if (!s.cal_ready) return false;
+    *out = s.cal_out;
+    s.cal_ready = false;
     return true;
 }
 

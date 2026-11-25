@@ -72,10 +72,10 @@ void bl_json_bool(bl_json_t *j, const char *key, bool value)
     puts_(j, value ? "true" : "false");
 }
 
-void bl_json_str(bl_json_t *j, const char *key, const char *value)
+/* "value", escaped, plain printable ASCII only. */
+static void put_quoted(bl_json_t *j, const char *value)
 {
     const char *p;
-    put_key(j, key);
     puts_(j, "\"");
     for (p = value; *p != '\0'; p++) {
         char c = *p;
@@ -91,6 +91,12 @@ void bl_json_str(bl_json_t *j, const char *key, const char *value)
         }
     }
     puts_(j, "\"");
+}
+
+void bl_json_str(bl_json_t *j, const char *key, const char *value)
+{
+    put_key(j, key);
+    put_quoted(j, value);
 }
 
 void bl_json_u16_array(bl_json_t *j, const char *key, const uint16_t *v, int n)
@@ -127,6 +133,45 @@ void bl_json_i32_array(bl_json_t *j, const char *key, const int32_t *v, int n)
         put_long(j, (long)v[i]);
     }
     puts_(j, "]");
+}
+
+void bl_json_i16_array(bl_json_t *j, const char *key, const int16_t *v, int n)
+{
+    int i;
+    put_key(j, key);
+    puts_(j, "[");
+    for (i = 0; i < n; i++) {
+        if (i > 0) puts_(j, ",");
+        put_long(j, (long)v[i]);
+    }
+    puts_(j, "]");
+}
+
+void bl_json_arr_begin(bl_json_t *j, const char *key)
+{
+    put_key(j, key);
+    puts_(j, "[");
+    j->need_comma = false;
+}
+
+void bl_json_arr_str(bl_json_t *j, const char *value)
+{
+    if (j->need_comma) puts_(j, ",");
+    put_quoted(j, value);
+    j->need_comma = true;
+}
+
+void bl_json_arr_int(bl_json_t *j, long value)
+{
+    if (j->need_comma) puts_(j, ",");
+    put_long(j, value);
+    j->need_comma = true;
+}
+
+void bl_json_arr_end(bl_json_t *j)
+{
+    puts_(j, "]");
+    j->need_comma = true;
 }
 
 void bl_json_obj_begin(bl_json_t *j, const char *key)

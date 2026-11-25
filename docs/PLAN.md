@@ -35,7 +35,7 @@ Rules that follow from this:
 │       ▼                                                                         │
 │  lib/bench_link/  ───────▶  lib/bacteria_sensor/   ◀── PORTABLE, goes on boat   │
 │  commands, JSON,            measurement state machine, averaging,               │
-│  cycle, stream, auto        dark subtraction, blank, detection decision         │
+│  cycle, stream, auto        dark subtraction, calibration, detection, retests   │
 │  (BENCH ONLY)               │                                                   │
 │                             ▼  bs_hw.h (interface, C)                           │
 │                        lib/bs_hw_arduino/  ◀── thin hardware layer, per board   │
@@ -75,32 +75,64 @@ Alternatives considered for the GUI: Tkinter (dated, awkward with streaming data
 - Amber 593 nm excites phycocyanin (cyanobacteria only) → fluorescence around 650 nm, seen in
   **F7** (630 nm) and partly F8.
 - The LEDs are never on together. One measurement is **dark1 → blue → dark2 → amber**.
+- **Caveat found in testing (Nov 2026).** Spirulina powder gave a signal under amber only.
+  Literature: blue light gives cyanobacteria up to ~10× less chlorophyll fluorescence than
+  green algae (most of their chlorophyll sits in photosystem I, which barely fluoresces, and
+  their PSII antenna is the phycobilisome, which blue light hardly excites). So "chlorophyll
+  under blue" is weak for exactly the organism we want to find, and amber-only is not always a
+  reflection. In intact cyanobacteria, amber light also reaches chlorophyll through phycocyanin
+  and shows up at 680 nm (F8 under amber). Turbidity is the other candidate: powder scatters
+  more amber light into F7 than clean water does, and the calibration only covers clean water.
+  The rule below still treats amber-only as suspect until control tests decide it.
 
 ### Signal chain
 
 1. Each phase: set LEDs, wait a settle time (about 20 ms), take `n` readings and average them.
 2. `diff = lit - dark` per channel removes ambient light and sensor offset.
-3. **Blank subtraction.** Dark subtraction does not remove excitation light that leaks through
-   the filters or scatters off the water and box. With clean water in the box, a blank
-   measurement is stored (`z` on the bench) and `net = diff - blank_diff` is used from then on.
-   Without a blank, `net = diff`, and detection is expected to be much less reliable.
-4. Features (first guess, to be checked with test data):
-   - `chl = net_blue[F8]`: chlorophyll signal.
-   - `pc = net_amber[F7]`: phycocyanin signal.
+3. **Calibration (clean water), a grid over all settings.** Dark subtraction does not remove
+   excitation light that leaks through the filters or reflects off the water and box (first
+   bench tests: amber reflecting into F7 was read as phycocyanin). With clean water in the box,
+   `z` (`bs_sensor.c` + `bs_cal.c`) measures **every gain (11) × every duty 10 … 100 % (10)**.
+   Blue and amber are independent, so one sequence with both LEDs at the same duty gives one blue
+   and one amber point: 110 steps × 5 runs, about 17 minutes. Per point it stores, per channel,
+   the mean diff ("blank") and the run-to-run standard deviation (noise), and a status:
+   - `saturated`: a channel saturated in a run. Higher duties at that gain are then skipped.
+   - `ambient_light`: a dark Clear reading above 50 % of fs (lid open).
+   - `weak`: blue F3 / amber F6 diff below 30 counts (too little light to measure anything).
+   - `unstable`: noise of the chl / pc channel above both 50 counts and 10 % of its level.
+   - `ok`: usable.
+   The table (~9.3 kB, 16-bit values) is saved as a file in flash (LittleFS) and loaded at boot.
+   A calibration passes if each LED has at least one usable point; a failed or aborted one
+   reloads the previous table from flash. Gain and duties can be changed freely afterwards:
+   a test uses the points for its own gain and duties (duties between steps: blank interpolated,
+   larger noise used; below 10 %: no point). `net = diff - blank`.
+4. **Thresholds** come from the grid point, per signal:
+   `min = max(30 counts, 5 × noise, 3 % of the clean-water level)`. The 3 % term covers slow
+   LED drift, which matters where the reflection is large (amber into F7).
+5. Features (first guess, to be checked with test data):
+   - `chl = net_blue[F8]`: chlorophyll signal (blue LED, all algae and cyanobacteria).
+   - `pc = net_amber[F7]`: phycocyanin signal (amber LED, cyanobacteria only).
    - `ratio = pc / chl`: high for cyanobacteria, low for green algae such as chlorella.
-5. Decision:
-   - `uncertain` if any channel saturated, the sensor failed, or a value is within a margin
-     of its threshold.
-   - `clear` if `chl` and `pc` are both below their minimums.
-   - `cyano` if `pc` is above its minimum and `ratio` is above its minimum.
-   - `algae` otherwise (chlorophyll present, phycocyanin low).
+6. Decision:
+   - `uncertain` if any channel saturated, no calibration, no usable grid point for the test's
+     gain and duties, or a value is within a margin (10 %) of its threshold.
+   - `clear` if `chl` and `pc` are both below their thresholds.
+   - `cyano` only with a signal under **both** LEDs (`chl` and `pc` above, `ratio` above its minimum).
+   - `algae` if `chl` is above and `pc` (or the ratio) is low.
+   - Amber only (`pc` above, `chl` below): treated as suspect (reflection / scatter). The
+     module reports `retest` and repeats the whole sequence by itself, up to 3 attempts in total.
+     Still amber-only on the last attempt: `uncertain` (`amber_only`). **Open:** see the caveat
+     above; cyanobacteria may genuinely look like this. To be decided from control tests.
+   - Possible next step, made possible by the grid: retest at a more sensitive setting (higher
+     gain or blue duty) instead of the same one.
 
-Thresholds start as placeholders and are set from spirulina vs chlorella vs clean-water tests.
+All numbers above are placeholders, set from spirulina vs chlorella vs clean-water tests.
 Known limits to state in the report:
 
 - Dried, dead spirulina may not fluoresce like live cells.
 - Turbidity scatters excitation light, and the blank only covers the water it was taken with.
-- One sensor, no calibration against a reference instrument.
+- One sensor. The clean-water calibration removes leakage and sets thresholds from noise; it is
+  not a calibration against a reference instrument, so results are not concentrations.
 
 Possible later step: normalise by the scatter channel (F3 under blue, F6 under amber).
 
@@ -124,8 +156,15 @@ bool bs_busy(void);
 bool bs_sequence_ready(bs_measurement_t *m, bs_detection_t *d);  /* true once per sequence */
 
 /* bs_detect.h: pure functions, no hardware, unit tested on the PC */
-void bs_compute_diffs(bs_measurement_t *m, const bs_blank_t *blank);
-void bs_detect(const bs_measurement_t *m, const bs_detect_cfg_t *cfg, bs_detection_t *out);
+void bs_compute_diffs(bs_measurement_t *m, const bs_cal_t *cal);
+void bs_detect(const bs_measurement_t *m, const bs_detect_cfg_t *cfg, const bs_cal_t *cal,
+               bs_detection_t *out);
+
+/* bs_cal.h: calibration maths, pure functions, unit tested on the PC */
+void bs_cal_begin(bs_cal_acc_t *acc);
+void bs_cal_add(bs_cal_acc_t *acc, const bs_measurement_t *m);
+bs_cal_reason_t bs_cal_finish(const bs_cal_acc_t *acc, const bs_cal_cfg_t *ccfg,
+                              const bs_detect_cfg_t *dcfg, bs_cal_t *out);
 ```
 
 ```c
@@ -136,6 +175,8 @@ bool     bs_hw_sensor_set_gain(uint8_t gain_index);
 bool     bs_hw_sensor_start(void);
 int      bs_hw_sensor_poll(uint16_t ch[10], uint8_t sat[10]);  /* 0 busy, 1 done, <0 error */
 uint32_t bs_hw_millis(void);
+bool     bs_hw_store_load(void *data, uint16_t len);        /* calibration file in flash */
+bool     bs_hw_store_save(const void *data, uint16_t len);
 ```
 
 The hardware layer adds its own read timeout, because the Adafruit library's
@@ -149,7 +190,8 @@ busy-waits a few ms per half reading, which is acceptable.
 ```
 firmware/
   platformio.ini        envs: d1_mini (now), nano_esp32 (later), native (unit tests)
-  lib/bacteria_sensor/  PORTABLE plain C: bs_types.h, bs_sensor.c/.h, bs_detect.c/.h, bs_hw.h
+  lib/bacteria_sensor/  PORTABLE plain C: bs_types.h, bs_sensor.c/.h, bs_detect.c/.h, bs_cal.c/.h,
+                        bs_hw.h
   lib/bs_hw_arduino/    hardware layer: bs_hw.h implemented with Arduino + Adafruit (C++),
                         board_pins.h with pins per board
   lib/bench_link/       BENCH ONLY, plain C: line command parser (bl_parse), JSON line writer
@@ -179,7 +221,7 @@ test sequence). It is replaced, not extended. These parts move over:
 2. `bench_link`: line parser (rules in PROTOCOL.md section 3.1) and JSON writer.
    `hello`, `state`, `reading`, `error`, all LED and sensor commands, streaming at about 5 Hz.
 3. Test sequence as a state machine, with averaging, `test` message, abort, auto mode.
-4. Blank (`z`/`Z`) and the first detection rule with placeholder thresholds, `detect` message.
+4. Calibration (`z`/`Z`, saved in flash), detection rule with retests, `detect` and `cal` messages.
 5. Native unit tests for detection and the command parser.
 6. Tune thresholds from test data.
 
@@ -211,9 +253,9 @@ it is talking to.
 ├──────────────────────┬──────────────────────────┬────────────────────────────────────────┤
 │ LEDs                 │ Sensor                   │ Test & detection                       │
 │ [■Blue][■Amber][Off] │ [Read once] [■Stream]    │ [Run test] [■Auto test] [Abort]        │
-│ [■Cycle]             │ Gain  [−]  64x  [+]      │ [Store blank] [Clear blank]  blank: ✗  │
+│ [■Cycle]             │ Gain  [−]  64x  [+]      │ [Calibrate…] [Clear calibration]       │
 │ Blue  ━━━━━○━━━  60% │ [I2C scan]               │                                        │
-│ Amber ━━━○━━━━━  40% │ sensor: OK · fs 18000    │ busy: no                               │
+│ Amber ━━━○━━━━━  40% │ sensor: OK · fs 18000    │ calibration: ✓ stored · busy: no       │
 ├──────────────────────┴──────────────────────────┴────────────────────────────────────────┤
 │ Channels   #152 · stream · LED blue 60% · gain 64x · fs 18000         [☐ Log scale]       │
 │ ┌──────────────────────────────────────────────────────────────────────────────────────┐ │
@@ -246,8 +288,11 @@ it is talking to.
   | `#6B00FF` | `#001AFF` | `#00CCFF` | `#12FF00` | `#A3FF00` | `#FFD800` | `#FF3B00` | `#E00000` | `#7A0000` | `#B4B4B4` |
 
 - The bar panel has a fixed dark background in every theme so yellow and lime stay readable.
-- Height is `value / fs` with `fs` from each reading. The log-scale toggle uses
-  `log(1 + value) / log(1 + fs)`. Both change only the display, not the data. Log scale
+- Height is `value / top` with `top = fs / divisor`, `fs` from each reading. A "Top of bars"
+  selector picks the divisor (fs, fs/2, fs/4, fs/8; default fs/4, because on the bench even
+  maximum gain and full LEDs only reached about half of fs). A value above the top is drawn full
+  height with a small white arrow (clipped), which is not the same as saturation. The log-scale
+  toggle uses `log(1 + value) / log(1 + top)`. All of this changes only the display, not the data. Log scale
   matters because fluorescence in F7/F8 is small next to excitation leakage in F3/F6.
 - **Saturation never changes a bar's colour.** A saturated channel (from the reading's `sat`
   array) gets a white outline, a **SAT** badge above the bar and its value in bold.
@@ -256,7 +301,7 @@ it is talking to.
   across platforms and can't do badges or log scale).
 
 ### Other behaviour
-- All button states (LED, duty, cycle, stream, auto, blank, gain, busy) follow the latest
+- All button states (LED, duty, cycle, stream, auto, calibration, gain, busy) follow the latest
   `state` message, never what the GUI assumes after sending. While `busy`, buttons that
   would be refused are disabled.
 - The last `test` result is shown as a table of the firmware's numbers.
@@ -268,16 +313,18 @@ it is talking to.
 - A free-text command box so any command can be sent by hand.
 - After connecting, wait for `hello`; send `v` after about 3 s if it does not come.
 
-### Calibration (planned, not in the first version)
+### Calibration
 
-- **Firmware:** a calibration mode for clean water. It runs the measurements, checks them
-  (for example: no saturation, readings repeatable, dark level sane) and stores the result as
-  the blank used by detection. The firmware decides whether a calibration passed.
-- **GUI:** a Calibrate button that opens a guided procedure: step by step instructions
-  ("fill the box with clean water", "close the lid", …), progress, and the firmware's
-  pass/fail result with its reasons. The GUI only guides and shows; the checks run on the ESP.
-- Protocol messages and commands for it are added to `docs/PROTOCOL.md` first.
-  The first version only has the plain blank commands (`z` / `Z`).
+- **Firmware** (section 4): `z` runs the clean-water calibration grid, checks every point,
+  saves the table in flash. The firmware decides whether it passed.
+- **GUI (now):** a Calibrate button shows one notice ("put the sensor in clean water, close the
+  lid, about 15–20 minutes"), then sends `z`. A progress bar shows the firmware's `pct` plus a
+  PC-side time-left estimate. The result comes from the `cal` summary (popup + Calibration tab).
+  The Calibration tab shows one gain × duty grid per LED coloured by status with each point's
+  threshold, the blank and noise per channel for a clicked point, and the current settings.
+  After connecting, the GUI asks for the stored table once (`k`). The status line warns when the
+  current gain / duties have no usable point.
+- **GUI (later):** a step-by-step guided procedure. It should need no new firmware messages.
 
 ### Maybe later
 
@@ -299,8 +346,8 @@ it is talking to.
 | 3 | Firmware speaks the full protocol | All commands and messages in PROTOCOL.md, test sequence non-blocking, unit tests pass on `native` |
 | 4 | GUI on fake device | All widgets work with `--fake` |
 | 5 | GUI on real device | Buttons control the LEDs, bars follow the sensor, state stays in sync |
-| 6 | Detection | Blank + detection rule; spirulina, chlorella and clean water told apart in repeated bench tests (or the limits documented honestly if not) |
-| 6b | Calibration | Firmware calibration mode + guided calibration in the GUI |
+| 6 | Detection | Calibration + detection rule; spirulina, chlorella and clean water told apart in repeated bench tests (or the limits documented honestly if not) |
+| 6b | Calibration | Firmware calibration grid (done, needs bench check) + guided calibration in the GUI (later) |
 | 7 | Ready for the boat | `lib/bacteria_sensor/` builds for the Nano ESP32 with the boat's pins, without the bench layer |
 | 8 | Optional extras | CSV recording, history plot |
 
@@ -310,7 +357,7 @@ it is talking to.
 - Firmware on hardware: `pio run` to compile. The developer flashes the board, checks the
   output by hand and reports back.
 - GUI: develop against `--fake`. Every feature must work there first.
-- End to end: blank with clean water, then repeated test sequences with clean water, chlorella
+- End to end: calibrate with clean water, then repeated test sequences with clean water, chlorella
   and spirulina at a few concentrations. Record the `test` and `detect` messages as evidence.
 
 ## 9. Known pitfalls
@@ -330,7 +377,10 @@ it is talking to.
 - Detection thresholds, margins and whether F8 under amber should count towards `pc`.
 - Default `n` (samples per phase), stream rate, integration time and gain.
 - Whether log scale should be the default in the GUI.
-- Whether the blank should be stored in flash.
+- Calibration check limits (runs, noise limits, 3 % drift term) and the number of retests.
+- Whether amber-only should count as cyanobacteria (see the caveat in section 4), and whether
+  F8 under amber should be used as a second cyanobacteria signal.
+- Turbidity: whether to correct F7 under amber by the scatter seen in F6.
 - Whether CSV recording is needed for the report.
 - Nano ESP32: pins (custom PCB), PWM API, native USB serial. Expected to touch only the
   hardware layer.

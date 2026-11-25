@@ -39,6 +39,14 @@ void bl_json_str(bl_json_t *j, const char *key, const char *value); /* escaped *
 void bl_json_u16_array(bl_json_t *j, const char *key, const uint16_t *v, int n);
 void bl_json_u8_array(bl_json_t *j, const char *key, const uint8_t *v, int n);
 void bl_json_i32_array(bl_json_t *j, const char *key, const int32_t *v, int n);
+void bl_json_i16_array(bl_json_t *j, const char *key, const int16_t *v, int n);
+
+/* Array built item by item: bl_json_arr_begin(&j, "gains"); bl_json_arr_str(&j, "1x"); ...
+   bl_json_arr_end(&j); */
+void bl_json_arr_begin(bl_json_t *j, const char *key);
+void bl_json_arr_str(bl_json_t *j, const char *value);
+void bl_json_arr_int(bl_json_t *j, long value);
+void bl_json_arr_end(bl_json_t *j);
 
 /* Nested object: bl_json_obj_begin(&j, "duty"); ...; bl_json_obj_end(&j); */
 void bl_json_obj_begin(bl_json_t *j, const char *key);

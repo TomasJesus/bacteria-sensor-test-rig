@@ -1,7 +1,9 @@
 # Serial protocol: bacteria sensor firmware ↔ bench test console
 
-> **Status: draft, protocol version 1.** Neither side implements it yet, so version 1 can still
-> change freely. Once both sides implement it, these rules apply:
+> **Status: protocol version 3.** Both sides implement it. Version 2 replaced the single-sequence
+> blank with a calibration and added the `retest` detection state. Version 3 made the calibration
+> cover every gain and duty step (`calpt` message, new `cal` summary, `k` command).
+> Rules for changes:
 > 1. Edit this file first, then update the firmware and the GUI.
 > 2. If an older GUI or firmware would misread the new version, increase `proto` in `hello`.
 > 3. Adding a new optional field does not need a version bump (receivers ignore unknown fields).
@@ -54,7 +56,7 @@ The "typical role" column is background for people reading the data. The GUI doe
 ### 2.3 `hello`: sent at boot and on `v`
 
 ```json
-{"t":"hello","fw":"sensor-test","fw_ver":"0.2.0","proto":1,"board":"d1_mini"}
+{"t":"hello","fw":"sensor-test","fw_ver":"0.4.0","proto":3,"board":"d1_mini"}
 ```
 
 | Field | Meaning |
@@ -64,7 +66,8 @@ The "typical role" column is background for people reading the data. The GUI doe
 | `proto` | Protocol version. The GUI warns if it does not match what it supports |
 | `board` | Board identifier, for display only (`"d1_mini"`, later `"nano_esp32"`) |
 
-A `state` message always follows `hello`.
+A `state` message always follows `hello`. If a calibration is stored, a `cal` summary with
+`src:"stored"` follows the `state` (section 2.9). The per-setting values are only sent on `k`.
 
 Opening the port resets the D1 mini, so the GUI waits for `hello` before sending commands.
 If no `hello` arrives within about 3 seconds, the GUI sends `v`. This is the normal case on
@@ -74,8 +77,8 @@ the Nano ESP32, whose native USB port does not reset the board when opened.
 
 ```json
 {"t":"state","led":"blue","duty":{"blue":60,"amber":40},"cycle":false,"stream":true,
- "stream_ms":200,"busy":false,"auto":false,"auto_ms":5000,"blank":false,
- "gain":"64x","atime":29,"astep":599,"fs":18000,"sensor_ok":true}
+ "stream_ms":200,"busy":false,"auto":false,"auto_ms":5000,"calibrating":false,"cal":true,
+ "cal_match":true,"gain":"64x","atime":29,"astep":599,"fs":18000,"sensor_ok":true}
 ```
 
 (Shown on two lines here for readability. On the wire it is one line.)
@@ -92,10 +95,12 @@ it sent.
 | `cycle` | Automatic blue → off → amber → off LED cycle running (LED check only, no readings) |
 | `stream` | Continuous single readings on |
 | `stream_ms` | Time between stream readings. The firmware decides it |
-| `busy` | A test sequence is running, or `auto` is on. Most commands are refused (section 3.5) |
+| `busy` | A test sequence or calibration is running, or `auto` is on. Most commands are refused (section 3.5) |
 | `auto` | Test sequence repeats automatically (`T` command) |
 | `auto_ms` | Time from the start of one automatic sequence to the next |
-| `blank` | A clean-water blank is stored and subtracted (`z` command) |
+| `calibrating` | A calibration (`z`) is running. `busy` is also `true` |
+| `cal` | A clean-water calibration with at least one usable point per LED is stored (in flash, survives a reset) |
+| `cal_match` | `cal` is true **and** it has usable points for the current gain with both current duties (section 2.8). Only then can detection use it |
 | `gain` | AS7341 gain as text, e.g. `"0.5x"`, `"64x"`, `"512x"` |
 | `atime`, `astep` | AS7341 integration settings |
 | `fs` | Full-scale count for the current settings: `min((atime+1)*(astep+1), 65535)` |
@@ -123,17 +128,17 @@ it sent.
 The firmware decides what counts as saturated: at least every count ≥ `fs`, and it may also
 use the sensor's analog saturation flag. The GUI never works this out itself.
 
-During a test sequence, each phase sends one `reading` (the averaged value if the firmware
-takes several samples per phase).
+During a test sequence or calibration run, each phase sends one `reading` (the averaged value
+if the firmware takes several samples per phase).
 
 ### 2.6 `test`: result of one test sequence
 
-Sent once after a dark → blue → dark → amber sequence finishes (from `t`, `T` or `z`). An
-aborted sequence sends no `test`.
+Sent once after every dark → blue → dark → amber sequence finishes: one per sample attempt
+(`t`, `T`) and one per calibration run (`z`). An aborted sequence sends no `test`.
 
 ```json
-{"t":"test","seq":7,"ms":52011,"kind":"sample","gain":"64x","fs":18000,
- "duty":{"blue":60,"amber":40},"n":4,"sat":false,
+{"t":"test","seq":7,"ms":52011,"kind":"sample","attempt":1,"max_attempts":3,"gain":"64x",
+ "fs":18000,"duty":{"blue":60,"amber":40},"n":4,"sat":false,
  "dark1":[...10],"blue":[...10],"dark2":[...10],"amber":[...10],
  "diff_blue":[...10],"diff_amber":[...10],"net_blue":[...10],"net_amber":[...10]}
 ```
@@ -142,13 +147,17 @@ aborted sequence sends no `test`.
 |---|---|
 | `seq` | Counter of test sequences since boot |
 | `ms` | Firmware uptime in ms when the sequence finished |
-| `kind` | `"sample"` (from `t` or `T`) or `"blank"` (from `z`, stored as the new blank) |
+| `kind` | `"sample"` (from `t` or `T`) or `"cal"` (one run of a calibration, from `z`) |
+| `attempt`, `max_attempts` | Only for `"sample"`: which attempt this is (1, 2, …) and the most the firmware will make. See `retest` in section 2.7 |
+| `step`, `steps` | Only for `"cal"`: which gain/duty step of the calibration grid this is (1 … `steps`). Steps can be skipped (section 2.8), so `step` may jump |
+| `run`, `runs` | Only for `"cal"`: which run of this step (1 … `runs`) |
+| `pct` | Only for `"cal"`: how far the whole calibration is, 0 to 100. For a progress bar |
 | `gain`, `fs`, `duty` | Settings used for the whole sequence |
 | `n` | Samples averaged per phase |
 | `sat` | `true` if any channel saturated in any phase |
 | `dark1`, `blue`, `dark2`, `amber` | Raw counts per phase |
 | `diff_blue`, `diff_amber` | `blue - dark1` and `amber - dark2`, signed |
-| `net_blue`, `net_amber` | Only when a blank is stored and `kind` is `"sample"`: the diff minus the blank's diff, signed |
+| `net_blue`, `net_amber` | Only for `"sample"` when `cal_match` is true: the diff minus the calibration's mean diff for these settings, signed |
 
 All the numbers are worked out by the firmware. The GUI only shows them.
 
@@ -156,32 +165,93 @@ All the numbers are worked out by the firmware. The GUI only shows them.
 
 ```json
 {"t":"detect","test_seq":7,"state":"cyano","label":"Cyanobacteria likely",
- "why":{"chl":1234,"pc":880,"ratio_pct":71,"chl_min":300,"pc_min":400,"ratio_min_pct":40}}
+ "why":{"chl":1234,"pc":880,"ratio_pct":71,"chl_min":300,"pc_min":400,"ratio_min_pct":40,
+ "cal":true,"attempt":1}}
 ```
 
 | Field | Meaning |
 |---|---|
 | `test_seq` | `seq` of the `test` message this decision is based on |
-| `state` | `"clear"`, `"algae"`, `"cyano"` or `"uncertain"` (see below) |
+| `state` | `"clear"`, `"algae"`, `"cyano"`, `"retest"` or `"uncertain"` (see below) |
 | `label` | Short text the GUI shows in the banner |
-| `why` | Optional object of name → number or string. The GUI shows these as text and does not interpret them |
+| `why` | Optional object of name → number, boolean or string. The GUI shows these as text and does not interpret them |
 
 | `state` | Meaning |
 |---|---|
 | `clear` | No fluorescence signal above the thresholds |
-| `algae` | Chlorophyll signal present, phycocyanin signal low: algae, but not clearly cyanobacteria |
-| `cyano` | Phycocyanin signal present relative to chlorophyll: cyanobacteria likely |
-| `uncertain` | Saturation, a sensor error, or values too close to a threshold to decide |
+| `algae` | Signal under blue (chlorophyll), none or little under amber: algae, but not clearly cyanobacteria |
+| `cyano` | Signal under **both** blue and amber: cyanobacteria likely |
+| `retest` | Signal under amber but not under blue. Real cells always show chlorophyll, so this is most likely amber light reflecting into the sensor. **Not a final answer**: the firmware repeats the sequence by itself and another `test` + `detect` follow |
+| `uncertain` | Saturation, not calibrated, no usable calibration point for these settings, a value too close to a threshold, or still amber-only after the last attempt |
 
 Detection is only ever based on a complete sample test sequence (dark and both LEDs).
 Single and stream readings never produce a `detect`. The firmware sends exactly one `detect`
-after every completed `test` of kind `"sample"`. The exact rule and thresholds are the
-firmware's business and are expected to change after testing. The `why` fields shown here
-are an example only.
+after every `test` of kind `"sample"`, and none after `"cal"`. One `t` gives up to
+`max_attempts` test/detect pairs: every pair but the last has state `retest`. The exact rule
+and thresholds are the firmware's business and are expected to change after testing. The
+`why` fields shown here are an example only.
 
 The GUI shows "no data" until the first `detect`.
 
-### 2.8 `error`
+### 2.8 Calibration grid and `calpt`: one calibrated setting
+
+A calibration (`z`) measures clean water at **every gain** (11 steps, `0.5x` … `512x`) and
+**every duty from 10 % to 100 % in steps of 10** (10 steps). Blue and amber are independent
+(they are never on together), so one test sequence with both duties at the same step
+calibrates one blue point and one amber point. The grid has 11 × 10 = 110 steps, each run
+`runs` times. Steps are skipped when the result is already known: if both LEDs saturate at a
+duty, every higher duty at that gain is marked saturated without measuring. A step also stops
+after its first run if both LEDs saturate in it.
+
+During a calibration one `calpt` per LED follows the last `test` of each measured step. `k` sends
+all measured points again. Skipped points have no `calpt`; they only appear (as `s`) in the
+status grid of the `cal` summary.
+
+```json
+{"t":"calpt","led":"blue","gain":"64x","duty":50,"status":"ok","min":95,
+ "blank":[...10],"sd":[...10]}
+```
+
+| Field | Meaning |
+|---|---|
+| `led` | `"blue"` or `"amber"` |
+| `gain`, `duty` | The setting of this point |
+| `status` | `"ok"` (usable), `"saturated"`, `"ambient_light"` (dark Clear too bright), `"weak"` (hardly any LED light seen: F3 for blue, F6 for amber), `"unstable"` (runs too different), `"none"` (not measured) |
+| `min` | Detection threshold at this point: `chl_min` (F8) for blue, `pc_min` (F7) for amber. Only when `status` is `"ok"` |
+| `blank` | Mean diff per channel with clean water (light that leaks or reflects into each channel) |
+| `sd` | Run-to-run standard deviation per channel (noise) |
+
+**Using the grid.** A sample test uses the blue point at (gain, blue duty) and the amber point
+at (gain, amber duty). A duty between two steps (e.g. 55 %) uses the two neighbouring points:
+`blank` is interpolated linearly and the larger `sd` is used. Below 10 % there is no point. Both
+points (or both neighbours) must be `"ok"`, otherwise the test is `uncertain` with reason
+`no_cal_point`.
+
+### 2.9 `cal`: calibration summary
+
+Sent when a calibration finishes (`src:"run"`), after `hello` + `state` when one is stored
+(`src:"stored"`), and at the end of `k`. An aborted calibration sends no `cal`.
+
+```json
+{"t":"cal","src":"run","ok":true,"reason":"","label":"Calibration passed: 186 of 220 points usable",
+ "saved":true,"runs":5,"fs":18000,"gains":["0.5x",...11],"duties":[10,20,...,100],
+ "usable":{"blue":95,"amber":91},
+ "blue":["wwwwoooooo",...11],"amber":["wwwooooooo",...11]}
+```
+
+| Field | Meaning |
+|---|---|
+| `src` | `"run"`: a calibration just finished. `"stored"`: the calibration in flash |
+| `ok` | At least one usable point for each LED. A failed calibration does **not** replace the stored one |
+| `reason` | Empty when `ok`. Otherwise the most common problem: `"ambient_light"`, `"led_not_seen"`, `"saturated"`, `"unstable"` |
+| `label` | Short text for people: what happened and what to do |
+| `saved` | Written to flash |
+| `runs`, `fs` | Runs per step, full scale the grid is valid for |
+| `gains`, `duties` | Row and column names of the grid |
+| `usable` | Number of `"ok"` points per LED (out of 110 each) |
+| `blue`, `amber` | Status grid, one string per gain (same order as `gains`), one letter per duty step: `o` ok, `s` saturated, `a` ambient light, `w` weak, `u` unstable, `-` not measured |
+
+### 2.10 `error`
 
 ```json
 {"t":"error","code":"unknown_command","msg":"x"}
@@ -244,17 +314,19 @@ other non-printable character with `?`. The GUI shows errors in the log and may 
 
 | Command | Action |
 |---|---|
-| `t` | Run one test sequence (dark, blue, dark, amber). Sends a `reading` per phase, then `test`, then `detect` |
-| `T` | Automatic test sequences on or off. When turned off, the running sequence still finishes |
-| `x` | Abort: stops the running sequence at once (no `test`, no `detect`) and turns `auto` off |
-| `z` | Run one test sequence with clean water in the box and store it as the blank. Sends `test` with `kind:"blank"`, no `detect` |
-| `Z` | Forget the stored blank |
+| `t` | Run one test (dark, blue, dark, amber). Sends a `reading` per phase, then `test`, then `detect`. If the result is `retest`, the firmware repeats this by itself, up to `max_attempts` times |
+| `T` | Automatic tests on or off. When turned off, the running test (including its retests) still finishes |
+| `x` | Abort: stops the running test or calibration at once (no `test`, `detect` or `cal`) and turns `auto` off |
+| `z` | Calibrate with clean water in the box over the whole gain/duty grid (section 2.8). Takes about 15 to 20 minutes. Sends `reading`s and a `test` with `kind:"cal"` per run, two `calpt` per step, then `cal`. No `detect`. Afterwards the gain is set back to what it was |
+| `Z` | Forget the stored calibration (also erases it from flash) |
+| `k` | Send the stored calibration: every measured `calpt` (up to 220 lines, paced so other messages still get through, about 5 s), then `cal` with `src:"stored"`. Not while busy |
 
-Starting a sequence (`t`, `T`, `z`) turns off `stream` and `cycle`. While it runs, the
-firmware controls the LEDs. After it ends or is aborted, both banks are off. `stream` and
+Starting a test or calibration (`t`, `T`, `z`) turns off `stream` and `cycle`. While it runs,
+the firmware controls the LEDs. After it ends or is aborted, both banks are off. `stream` and
 `cycle` stay off.
 
-The blank is kept in RAM only and is lost on reset.
+The calibration is stored in flash (a file in the board's flash filesystem) and loaded at boot.
+Because it covers every gain and duty step, gain and duties can be changed freely afterwards.
 
 ### 3.5 Commands while busy
 
@@ -275,17 +347,19 @@ answered with `error` `busy` and changes nothing.
   can reach about **5 readings per second**. The firmware sets the rate and reports it in
   `stream_ms`.
 - A test sequence takes about 4 × (LED settle time + `n` readings). With `n` = 4 that is
-  roughly 2 seconds. `auto_ms` must be longer than that.
+  roughly 2 seconds. With retests a `t` can take up to `max_attempts` × that. A calibration
+  takes up to 110 steps × `runs` × that: about 17 minutes with 5 runs, less when steps are skipped.
 - At 115200 baud the link carries about 11 kB/s. A `reading` line is about 200 bytes, so 5 Hz
-  uses under 10 %. A `test` line is up to about 800 bytes.
+  uses under 10 %. A `test` line is up to about 800 bytes, a `cal` line about 500, a `calpt`
+  line about 200.
 
 ## 5. Example session
 
 ```
 → (GUI opens port, board resets)
 ← ets Jan  8 2013,rst cause:2, boot mode:(3,6)          (boot noise, goes to log)
-← {"t":"hello","fw":"sensor-test","fw_ver":"0.2.0","proto":1,"board":"d1_mini"}
-← {"t":"state","led":"off","duty":{"blue":50,"amber":50},"cycle":false,"stream":false,"stream_ms":200,"busy":false,"auto":false,"auto_ms":5000,"blank":false,"gain":"64x","atime":29,"astep":599,"fs":18000,"sensor_ok":true}
+← {"t":"hello","fw":"sensor-test","fw_ver":"0.4.0","proto":3,"board":"d1_mini"}
+← {"t":"state","led":"off","duty":{"blue":50,"amber":50},"cycle":false,"stream":false,"stream_ms":200,"busy":false,"auto":false,"auto_ms":5000,"calibrating":false,"cal":false,"cal_match":false,"gain":"64x","atime":29,"astep":599,"fs":18000,"sensor_ok":true}
 → b
 ← {"t":"state","led":"blue",...}
 → m
@@ -296,23 +370,32 @@ answered with `error` `busy` and changes nothing.
 ← {"t":"state","led":"off",...,"stream":false,"busy":true,...}
 ← {"t":"reading","seq":3,...,"src":"test","phase":"dark1",...}
 ← ... blue, dark2, amber ...
-← {"t":"test","seq":1,"kind":"sample",...,"diff_blue":[...],"diff_amber":[...]}
-← {"t":"detect","test_seq":1,"state":"clear","label":"No algae signal","why":{...}}
+← {"t":"test","seq":1,"kind":"sample","attempt":1,...,"diff_blue":[...],"diff_amber":[...]}
+← {"t":"detect","test_seq":1,"state":"uncertain","label":"Uncertain: not calibrated","why":{...}}
 ← {"t":"state","led":"off",...,"busy":false,...}
+→ z                                                      (clean water in the box)
+← {"t":"state",...,"busy":true,"calibrating":true,...}
+← {"t":"reading",...,"phase":"dark1",...}  ... blue, dark2, amber ...
+← {"t":"test","kind":"cal","step":1,"steps":110,"run":1,"runs":5,"pct":0,"gain":"0.5x","duty":{"blue":10,"amber":10},...}
+← ... 4 more runs ...
+← {"t":"calpt","led":"blue","gain":"0.5x","duty":10,"status":"weak",...}
+← {"t":"calpt","led":"amber","gain":"0.5x","duty":10,"status":"weak",...}
+← ... every gain and duty step ...
+← {"t":"cal","src":"run","ok":true,"reason":"","label":"Calibration passed: 186 of 220 points usable",...}
+← {"t":"state",...,"busy":false,"calibrating":false,"cal":true,"cal_match":true,...}
 → pb150
 ← {"t":"error","code":"bad_argument","msg":"pb150"}
 ```
 
 ## 6. Open points
 
-- **Calibration mode (planned, not in the first version).** A firmware mode for calibrating in
-  clean water, driven step by step from a guided procedure in the GUI. The messages and
-  commands will be added here before either side implements it. `z`/`Z` (blank) are the first
-  building block and may be folded into it.
-
-- Detection rule, thresholds and the final `why` fields: decided from spirulina, chlorella
-  and clean-water tests.
+- **Guided calibration (later).** The GUI currently only asks the user to put the sensor in
+  clean water before sending `z`. A step-by-step guide may come later; it should not need new
+  firmware messages.
+- **Retest at other settings.** The grid makes it possible for a retest to use a more sensitive
+  gain or duty (e.g. more blue light when only amber showed a signal). Not implemented yet.
+- Detection rule, thresholds, calibration checks and the final `why` fields: decided from
+  spirulina, chlorella and clean-water tests.
 - Whether a direct gain command (e.g. `pg64`) and integration-time commands are worth adding.
 - Whether `+`/`-` are still useful once the GUI has sliders.
-- Whether the blank should survive a reset (needs flash storage, more relevant on the boat).
 - Nano ESP32: expected change is only `board` in `hello`.

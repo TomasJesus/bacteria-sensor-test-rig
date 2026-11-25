@@ -6,7 +6,7 @@
 #include <string.h>
 
 /* Every single-letter command in docs/PROTOCOL.md section 3. */
-static const char LETTER_COMMANDS[] = "baoc+-rmgGstTxzZ?v";
+static const char LETTER_COMMANDS[] = "baoc+-rmgGstTxzZk?v";
 
 bool bl_is_letter_command(char c)
 {

@@ -7,10 +7,12 @@
 #include <unity.h>
 
 #include "bl_app.h"
+#include "bs_cal.h"
 #include "bs_sensor.h"
 #include "fake_hw.h"
 
-static char out[65536];
+/* Large: a whole calibration prints a few hundred kB. */
+static char out[2 * 1024 * 1024];
 static size_t out_len;
 
 static void capture(const char *data, size_t len)
@@ -63,6 +65,20 @@ static void run_ms(uint32_t ms)
         fake.now++;
         bl_app_update(fake.now);
     }
+}
+
+/* Clean water in the box (fake values as set), then 'z' until the grid is done. */
+static void calibrate(void)
+{
+    uint32_t i;
+    send("z");
+    for (i = 0; i < 600000 && bs_calibrating(); i++) run_ms(1);
+    TEST_ASSERT_FALSE_MESSAGE(bs_calibrating(), "calibration did not finish");
+}
+
+static const bs_cal_point_t *point(bs_led_t led, uint8_t gain, uint8_t duty_pct)
+{
+    return bs_cal_point(bs_get_calibration(), led, gain, (uint8_t)(duty_pct / 10 - 1));
 }
 
 static void boot(void)
@@ -179,29 +195,240 @@ static void test_abort_stops_sequence(void)
     TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
 }
 
-static void test_cyano_detected(void)
+static void test_not_calibrated_is_uncertain(void)
 {
     fake.blue_f8 = 1000;
     fake.amber_f7 = 600;
     send("t");
     clear_output();
     run_ms(3000);
-    TEST_ASSERT_EQUAL_INT(1, count("\"state\":\"cyano\""));
+    TEST_ASSERT_EQUAL_INT(1, count("\"t\":\"detect\""));
+    TEST_ASSERT_EQUAL_INT(1, count("\"reason\":\"not_calibrated\""));
+    TEST_ASSERT_EQUAL_INT(0, count("\"net_blue\""));
 }
 
-static void test_blank_then_sample_has_net(void)
+static void test_cyano_detected(void)
 {
-    send("z");
+    calibrate();
+    fake.blue_f8 = 1000;  /* at duty 50 %: 500 counts */
+    fake.amber_f7 = 600;  /* 300 counts */
+    send("t");
+    clear_output();
     run_ms(3000);
-    TEST_ASSERT_TRUE(bs_has_blank());
-    TEST_ASSERT_EQUAL_INT(1, count("\"kind\":\"blank\""));
-    TEST_ASSERT_EQUAL_INT(0, count("\"t\":\"detect\"")); /* no decision on a blank */
+    TEST_ASSERT_EQUAL_INT(1, count("\"state\":\"cyano\""));
+    TEST_ASSERT_EQUAL_INT(1, count("\"attempt\":1,\"max_attempts\":3"));
+}
 
+/* Fake light at 64x and 100 %: F3 / F6 5000, F8 / F7 1000 (reflection). x2 per gain step. */
+static void test_calibration_walks_the_grid(void)
+{
+    clear_output();
+    calibrate();
+    TEST_ASSERT_TRUE(bs_has_calibration());
+    TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"cal\",\"src\":\"run\",\"ok\":true"));
+    TEST_ASSERT_EQUAL_INT(1, count("\"saved\":true"));
+    TEST_ASSERT_EQUAL_INT(0, count("\"t\":\"detect\""));
+
+    /* 104 measured steps: 256x stops after 90 %, 512x after 50 % (both LEDs saturated). */
+    TEST_ASSERT_EQUAL_INT(2 * 104, count("{\"t\":\"calpt\""));
+    TEST_ASSERT_EQUAL_INT(1, count("\"step\":1,\"steps\":110,\"run\":1,\"runs\":5,\"pct\":0"));
+    /* last measured step: 512x 50 % (step 105); the steps after it were skipped */
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"test\""), "\"step\":105,\"steps\":110"));
+
+    /* 64x, 50 %: F8 reflection 1000 * 0.5 = 500 */
+    TEST_ASSERT_EQUAL(BS_CALPT_OK, point(BS_LED_BLUE, 7, 50)->status);
+    TEST_ASSERT_EQUAL_INT16(500, point(BS_LED_BLUE, 7, 50)->mean[BS_CH_F8]);
+    TEST_ASSERT_EQUAL_INT16(500, point(BS_LED_AMBER, 7, 50)->mean[BS_CH_F7]);
+    /* 512x, 40 %: 1000 * 0.4 * 8 = 3200 */
+    TEST_ASSERT_EQUAL_INT16(3200, point(BS_LED_BLUE, 10, 40)->mean[BS_CH_F8]);
+    /* 0.5x, 10 %: F3 only ~4 counts: weak. 4x, 10 %: F3 62: usable */
+    TEST_ASSERT_EQUAL(BS_CALPT_WEAK, point(BS_LED_BLUE, 0, 10)->status);
+    TEST_ASSERT_EQUAL(BS_CALPT_OK, point(BS_LED_BLUE, 3, 10)->status);
+    /* saturated, and the skipped duties above it marked saturated too */
+    TEST_ASSERT_EQUAL(BS_CALPT_SATURATED, point(BS_LED_AMBER, 9, 90)->status);
+    TEST_ASSERT_EQUAL(BS_CALPT_SATURATED, point(BS_LED_AMBER, 9, 100)->status);
+    TEST_ASSERT_EQUAL(BS_CALPT_SATURATED, point(BS_LED_BLUE, 10, 100)->status);
+
+    /* summary grid: 0.5x row, weak at 10..70 % */
+    TEST_ASSERT_EQUAL_INT(1, count("\"blue\":[\"wwwwwwwooo\",\"wwwooooooo\",\"wooooooooo\""));
+    TEST_ASSERT_EQUAL_INT(2, count("\"ooooooooss\",\"oooosssss")); /* blue and amber */
+    /* the gain is back where it was */
+    TEST_ASSERT_EQUAL_UINT8(7, bs_get_gain_index());
+    TEST_ASSERT_EQUAL_UINT8(7, fake.gain_index);
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"state\""), "\"cal\":true,\"cal_match\":true"));
+}
+
+static void test_calibrated_sample_has_net(void)
+{
+    calibrate();
     clear_output();
     send("t");
     run_ms(3000);
     TEST_ASSERT_EQUAL_INT(1, count("\"net_blue\""));
-    TEST_ASSERT_EQUAL_INT(1, count("\"blank\":true}")); /* end of detect "why" */
+    TEST_ASSERT_EQUAL_INT(1, count("\"state\":\"clear\""));
+    TEST_ASSERT_EQUAL_INT(1, count("\"cal\":true,\"attempt\":1}")); /* end of detect "why" */
+}
+
+static void test_settings_can_change_after_calibration(void)
+{
+    calibrate();
+    send("pb80\n");
+    send("G");
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"state\""), "\"cal\":true,\"cal_match\":true"));
+    clear_output();
+    send("t");
+    run_ms(3000);
+    TEST_ASSERT_EQUAL_INT(1, count("\"net_blue\""));
+    TEST_ASSERT_EQUAL_INT(1, count("\"state\":\"clear\""));
+}
+
+static void test_duty_between_steps_is_interpolated(void)
+{
+    calibrate();
+    send("pa55\n"); /* between 50 % and 60 % */
+    TEST_ASSERT_TRUE(bs_calibration_matches());
+    fake.amber_f7 = 0;
+    clear_output();
+    send("t");
+    run_ms(3000);
+    /* F7 at 55 %: 550, blank interpolated (500 + 600) / 2 = 550: net 0 */
+    TEST_ASSERT_EQUAL_INT(1, count("\"state\":\"clear\""));
+}
+
+static void test_no_cal_point_below_ten_percent(void)
+{
+    calibrate();
+    send("pb5\n");
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"state\""), "\"cal\":true,\"cal_match\":false"));
+    clear_output();
+    send("t");
+    run_ms(3000);
+    TEST_ASSERT_EQUAL_INT(1, count("\"reason\":\"no_cal_point\""));
+    TEST_ASSERT_EQUAL_INT(0, count("\"net_blue\""));
+}
+
+static void test_calibrating_shows_in_state(void)
+{
+    clear_output();
+    send("z");
+    TEST_ASSERT_TRUE(bs_calibrating());
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"state\""), "\"busy\":true"));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"state\""), "\"calibrating\":true"));
+    run_ms(200000);
+    TEST_ASSERT_FALSE(bs_calibrating());
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"state\""), "\"calibrating\":false"));
+}
+
+static void test_amber_only_is_retested_then_uncertain(void)
+{
+    calibrate();
+    fake.amber_f7 = 2000; /* amber signal, nothing under blue */
+    clear_output();
+    send("t");
+    run_ms(3000);
+    TEST_ASSERT_EQUAL_INT(3, count("\"t\":\"test\""));
+    TEST_ASSERT_EQUAL_INT(3, count("\"t\":\"detect\""));
+    TEST_ASSERT_EQUAL_INT(2, count("\"state\":\"retest\""));
+    TEST_ASSERT_EQUAL_INT(1, count("\"attempt\":3,\"max_attempts\":3"));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"uncertain\""));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"reason\":\"amber_only\""));
+    TEST_ASSERT_FALSE(bs_sequence_running());
+    TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
+}
+
+static void test_retest_gives_real_answer_when_blue_appears(void)
+{
+    int i;
+    calibrate();
+    fake.amber_f7 = 2000;
+    clear_output();
+    send("t");
+    for (i = 0; i < 3000 && count("\"state\":\"retest\"") == 0; i++) run_ms(1);
+    TEST_ASSERT_TRUE(bs_sequence_running()); /* retest started by itself, still busy */
+    fake.blue_f8 = 3000;                     /* second attempt sees chlorophyll too */
+    run_ms(3000);
+    TEST_ASSERT_EQUAL_INT(2, count("\"t\":\"detect\""));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"cyano\""));
+}
+
+static void test_calibration_survives_reboot(void)
+{
+    calibrate();
+    boot(); /* fake flash is kept */
+    TEST_ASSERT_TRUE(bs_has_calibration());
+    TEST_ASSERT_TRUE(bs_calibration_matches());
+    TEST_ASSERT_EQUAL_INT16(500, point(BS_LED_BLUE, 7, 50)->mean[BS_CH_F8]);
+    TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"cal\",\"src\":\"stored\",\"ok\":true"));
+    TEST_ASSERT_EQUAL_INT(0, count("{\"t\":\"calpt\"")); /* the table only on 'k' */
+    TEST_ASSERT_TRUE(strstr(out, "{\"t\":\"state\"") < strstr(out, "{\"t\":\"cal\""));
+}
+
+static void test_k_sends_the_table(void)
+{
+    calibrate();
+    clear_output();
+    send("k");
+    run_ms(10000);
+    TEST_ASSERT_EQUAL_INT(2 * 104, count("{\"t\":\"calpt\""));
+    TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"cal\",\"src\":\"stored\""));
+    TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"calpt\",\"led\":\"blue\",\"gain\":\"64x\",\"duty\":50,\"status\":\"ok\",\"min\":30,"));
+}
+
+static void test_k_without_calibration_is_error(void)
+{
+    clear_output();
+    send("k");
+    TEST_ASSERT_EQUAL_INT(1, count("\"code\":\"bad_argument\""));
+}
+
+static void test_clear_calibration_also_clears_flash(void)
+{
+    calibrate();
+    send("Z");
+    TEST_ASSERT_FALSE(bs_has_calibration());
+    boot();
+    TEST_ASSERT_FALSE(bs_has_calibration());
+    TEST_ASSERT_EQUAL_INT(0, count("\"t\":\"cal\""));
+}
+
+static void test_unstable_points_are_not_used(void)
+{
+    fake.jitter = 100; /* noise ~110: above 10 % of 500 (64x, 50 %), not of 3200 (512x, 40 %) */
+    calibrate();
+    TEST_ASSERT_TRUE(bs_has_calibration()); /* bright points are still fine */
+    TEST_ASSERT_EQUAL(BS_CALPT_UNSTABLE, point(BS_LED_BLUE, 7, 50)->status);
+    TEST_ASSERT_FALSE(bs_calibration_matches());
+}
+
+static void test_failed_calibration_keeps_old(void)
+{
+    calibrate();
+    fake.ambient = 10000; /* lid open: dark Clear above half of fs everywhere */
+    clear_output();
+    calibrate();
+    TEST_ASSERT_EQUAL_INT(1, count("\"ok\":false,\"reason\":\"ambient_light\""));
+    TEST_ASSERT_EQUAL_INT(1, count("\"saved\":false"));
+    TEST_ASSERT_TRUE(bs_has_calibration()); /* the first one is back */
+    TEST_ASSERT_EQUAL_INT16(500, point(BS_LED_BLUE, 7, 50)->mean[BS_CH_F8]);
+    TEST_ASSERT_EQUAL_UINT8(7, fake.gain_index);
+}
+
+static void test_abort_during_calibration_restores_old(void)
+{
+    calibrate();
+    send("pb80\n");
+    send("z");
+    run_ms(5000);
+    TEST_ASSERT_TRUE(bs_calibrating());
+    send("x");
+    clear_output();
+    run_ms(3000);
+    TEST_ASSERT_EQUAL_INT(0, count("\"t\":\"cal\""));
+    TEST_ASSERT_FALSE(bs_calibrating());
+    TEST_ASSERT_TRUE(bs_has_calibration());
+    TEST_ASSERT_TRUE(bs_calibration_matches());
+    TEST_ASSERT_EQUAL_UINT8(7, bs_get_gain_index());
+    TEST_ASSERT_EQUAL_UINT8(7, fake.gain_index);
 }
 
 static void test_sensor_missing_at_boot(void)
@@ -240,8 +467,23 @@ int main(void)
     RUN_TEST(test_sequence_sends_phases_test_and_detect);
     RUN_TEST(test_commands_refused_while_busy);
     RUN_TEST(test_abort_stops_sequence);
+    RUN_TEST(test_not_calibrated_is_uncertain);
     RUN_TEST(test_cyano_detected);
-    RUN_TEST(test_blank_then_sample_has_net);
+    RUN_TEST(test_calibration_walks_the_grid);
+    RUN_TEST(test_calibrated_sample_has_net);
+    RUN_TEST(test_settings_can_change_after_calibration);
+    RUN_TEST(test_duty_between_steps_is_interpolated);
+    RUN_TEST(test_no_cal_point_below_ten_percent);
+    RUN_TEST(test_calibrating_shows_in_state);
+    RUN_TEST(test_amber_only_is_retested_then_uncertain);
+    RUN_TEST(test_retest_gives_real_answer_when_blue_appears);
+    RUN_TEST(test_calibration_survives_reboot);
+    RUN_TEST(test_k_sends_the_table);
+    RUN_TEST(test_k_without_calibration_is_error);
+    RUN_TEST(test_clear_calibration_also_clears_flash);
+    RUN_TEST(test_unstable_points_are_not_used);
+    RUN_TEST(test_failed_calibration_keeps_old);
+    RUN_TEST(test_abort_during_calibration_restores_old);
     RUN_TEST(test_sensor_missing_at_boot);
     RUN_TEST(test_sensor_timeout_during_sequence);
     return UNITY_END();

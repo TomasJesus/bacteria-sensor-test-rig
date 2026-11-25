@@ -7,6 +7,7 @@
 #include "bs_hw_arduino.h"
 
 #include <Arduino.h>
+#include <LittleFS.h>
 #include <Wire.h>
 #include <Adafruit_AS7341.h>
 
@@ -17,6 +18,9 @@
 #include "board_pins.h"
 
 static Adafruit_AS7341 as7341;
+static bool fs_ok = false;  /* flash filesystem mounted */
+
+#define CAL_FILE "/cal.bin"
 
 /* The library reads 12 values (two halves, each with its own Clear and NIR).
    These are the 10 we use, in BS_NUM_CH order: F1..F8, Clear, NIR (second half). */
@@ -48,6 +52,14 @@ void bs_hw_arduino_begin(void)
 #endif
 
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+
+    /* Flash filesystem for the calibration file. ESP8266: begin() formats an empty or broken
+       filesystem by itself (the very first boot takes a few seconds). ESP32: begin(true). */
+#if defined(ESP8266)
+    fs_ok = LittleFS.begin();
+#else
+    fs_ok = LittleFS.begin(true);
+#endif
 }
 
 void bs_hw_led_write(bs_led_t led, uint8_t duty_pct)
@@ -119,4 +131,24 @@ bool bs_hw_i2c_probe(uint8_t addr)
 const char *bs_hw_board_name(void)
 {
     return BOARD_NAME;
+}
+
+bool bs_hw_store_load(void *data, uint16_t len)
+{
+    if (!fs_ok || len > BS_HW_STORE_MAX) return false;
+    File f = LittleFS.open(CAL_FILE, "r");
+    if (!f) return false;
+    size_t got = f.read(static_cast<uint8_t *>(data), len);
+    f.close();
+    return got == len;
+}
+
+bool bs_hw_store_save(const void *data, uint16_t len)
+{
+    if (!fs_ok || len > BS_HW_STORE_MAX) return false;
+    File f = LittleFS.open(CAL_FILE, "w");  /* "w" replaces the old file */
+    if (!f) return false;
+    size_t put = f.write(static_cast<const uint8_t *>(data), len);
+    f.close();
+    return put == len;
 }

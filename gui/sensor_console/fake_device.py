@@ -1,9 +1,10 @@
 """Simulated firmware for `python -m sensor_console --fake`.
 
 Behaves like the bench firmware described in docs/PROTOCOL.md (commands, busy rules, state,
-errors, timings) so the GUI can be built and tested without hardware. The readings are made-up
-numbers and the detection results are CANNED per fake sample: this is not a second
-implementation of the firmware's detection rule.
+errors, calibration grid, retests) so the GUI can be built and tested without hardware.
+The readings are made-up numbers, and the detection and calibration results are CANNED or
+random: this is not a second implementation of the firmware's detection rule or checks.
+The calibration runs on a faster clock than the real one (seconds, not minutes).
 
 Every message goes through the same line parser as real serial data (DeviceLink._handle_line).
 """
@@ -16,30 +17,46 @@ import time
 from PySide6.QtCore import QTimer
 
 from .link import DeviceLink
-from .protocol import ALLOWED_WHILE_BUSY, NUM_CH, PHASES, PROTO_VERSION, Cmd
+from .protocol import ALLOWED_WHILE_BUSY, CAL_DUTIES, CAL_GAINS, NUM_CH, PHASES, PROTO_VERSION, Cmd
 
-GAINS = ("0.5x", "1x", "2x", "4x", "8x", "16x", "32x", "64x", "128x", "256x", "512x")
+FW_VER = "0.4.0-fake"
+GAINS = CAL_GAINS
 GAIN_FACTOR = (0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
-LETTERS = frozenset("baoc+-rmgGstTxzZ?v")
+LETTERS = frozenset("baoc+-rmgGstTxzZk?v")
 MAX_CMD = 32
 
 ATIME, ASTEP = 29, 599
 FS = min((ATIME + 1) * (ASTEP + 1), 65535)  # 18000
 READ_MS, SETTLE_MS, SAMPLES_PER_PHASE = 110, 20, 4
+CAL_PHASE_MS = 15  # fake calibration phase time (the real one is ~460 ms)
 STREAM_MS, AUTO_MS, CYCLE_MS = 200, 5000, 2000
+MAX_ATTEMPTS, CAL_RUNS = 3, 2  # the real firmware uses 5 runs per calibration step
 PHASE_LED = ("off", "blue", "off", "amber")
+F3, F6, F7, F8, CLEAR_CH = 2, 5, 6, 7, 8
 
-# Made-up counts at gain 64x and 100 % duty.
-DARK = (120, 110, 105, 130, 140, 150, 160, 170, 600, 90)
-BLUE_LIGHT = (800, 9000, 14000, 2500, 600, 300, 250, 250, 20000, 150)
-AMBER_LIGHT = (100, 80, 120, 400, 2500, 15000, 2500, 600, 18000, 200)
+# Made-up counts at gain 64x and 100 % duty (like the bench: about half of fs at 512x).
+DARK = (15, 14, 13, 16, 17, 19, 20, 21, 75, 11)
+BLUE_LIGHT = (100, 1125, 1750, 310, 75, 38, 30, 30, 2500, 20)
+AMBER_LIGHT = (12, 10, 15, 50, 310, 1900, 310, 75, 2250, 25)
 
-# Fake samples: (name, extra F8 under blue, extra F7 under amber, canned state, canned label)
+# Canned results: (state, label, reason or None).
+RETEST = ("retest", "Amber signal only (likely reflection), testing again", None)
+CLEAR = ("clear", "No algae signal", None)
+
+# Fake samples: (name, extra F8 under blue, extra F7 under amber, canned result per attempt).
+# The last entry of the list is the final answer; every earlier one is a retest.
 SAMPLES = (
-    ("clean water", 0, 0, "clear", "No algae signal"),
-    ("chlorella", 900, 80, "algae", "Algae, not clearly cyanobacteria"),
-    ("spirulina", 800, 700, "cyano", "Cyanobacteria likely"),
+    ("clean water", 0, 0, [CLEAR]),
+    ("chlorella", 120, 10, [("algae", "Algae, not clearly cyanobacteria", None)]),
+    ("spirulina", 100, 90, [("cyano", "Cyanobacteria likely", None)]),
+    ("amber reflection", 0, 80,
+     [RETEST, RETEST, ("uncertain", "Uncertain: amber signal only, every attempt", "amber_only")]),
+    ("reflection once", 0, 80, [RETEST, CLEAR]),
 )
+
+# Imitates the firmware's flash: the calibration survives disconnect / reconnect.
+# "points": {(led, gain index, duty index): calpt message}, "summary": cal message.
+_flash: dict = {"points": None, "summary": None}
 
 
 class FakeDevice(DeviceLink):
@@ -90,8 +107,10 @@ class FakeDevice(DeviceLink):
         self.auto = False
         self.auto_t = 0
         self.gain = 7
-        self.blank = None  # (diff_blue, diff_amber) when stored
-        self.seq = None    # dict while a test sequence runs
+        self.user_gain = 7
+        self.seq = None    # dict while a test sequence / calibration runs
+        self.new_points: dict = {}
+        self.dump: list = []  # calpt messages still to send for "k"
         self.single_due = None
         self.reading_seq = 0
         self.test_seq = 0
@@ -115,22 +134,41 @@ class FakeDevice(DeviceLink):
         self._line("ets Jan  8 2013,rst cause:2, boot mode:(3,6)")
         self._line("���")
         self._line("")
-        self._line("Bacteria sensor bench firmware 0.2.0 (FAKE DEVICE). Type ? for help.")
-        self._hello()
-        self._state()
+        self._line(f"Bacteria sensor bench firmware {FW_VER} (FAKE DEVICE). Type ? for help.")
+        self._greeting()
         self._timer.start()
 
-    def _hello(self) -> None:
-        self._json({"t": "hello", "fw": "sensor-test", "fw_ver": "0.2.0-fake",
+    def _greeting(self) -> None:
+        self._json({"t": "hello", "fw": "sensor-test", "fw_ver": FW_VER,
                     "proto": PROTO_VERSION, "board": "fake"})
+        self._state()
+        if _flash["summary"] is not None:
+            self._json(dict(_flash["summary"], src="stored", saved=True))
 
     def _busy(self) -> bool:
         return self.seq is not None or self.auto
 
+    def _calibrating(self) -> bool:
+        return self.seq is not None and self.seq["kind"] == "cal"
+
+    def _point_ok(self, led: str, gain: int, duty: int) -> bool:
+        """Like the firmware's lookup: duty >= 10 %, and the grid point(s) around it usable."""
+        points = _flash["points"]
+        if points is None or duty < 10 or duty > 100:
+            return False
+        lo = duty // 10 - 1
+        steps = [lo] if duty % 10 == 0 else [lo, lo + 1]
+        return all(points.get((led, gain, s), {}).get("status") == "ok" for s in steps)
+
+    def _cal_match(self) -> bool:
+        return (_flash["summary"] is not None and self._point_ok("blue", self.gain, self.duty["blue"])
+                and self._point_ok("amber", self.gain, self.duty["amber"]))
+
     def _state_dict(self) -> dict:
         return {"t": "state", "led": self.led, "duty": dict(self.duty), "cycle": self.cycle,
                 "stream": self.stream, "stream_ms": STREAM_MS, "busy": self._busy(),
-                "auto": self.auto, "auto_ms": AUTO_MS, "blank": self.blank is not None,
+                "auto": self.auto, "auto_ms": AUTO_MS, "calibrating": self._calibrating(),
+                "cal": _flash["summary"] is not None, "cal_match": self._cal_match(),
                 "gain": GAINS[self.gain], "atime": ATIME, "astep": ASTEP, "fs": FS,
                 "sensor_ok": True}
 
@@ -142,32 +180,34 @@ class FakeDevice(DeviceLink):
     def _error(self, code: str, msg: str) -> None:
         self._json({"t": "error", "code": code, "msg": msg})
 
-    def _values(self, led: str) -> tuple[list[int], list[int]]:
+    def _values(self, led: str, duty: int | None = None) -> tuple[list[int], list[int]]:
         """Made-up channel counts for one reading with this LED on."""
         g = GAIN_FACTOR[self.gain] / 64.0
-        _, extra_f8, extra_f7, _, _ = self.sample
+        _, extra_f8, extra_f7, _ = self.sample
+        if duty is None:
+            duty = self.duty.get(led, 0)
+        k = duty / 100.0
         ch = []
         for i in range(NUM_CH):
             v = float(DARK[i])
             if led == "blue":
-                k = self.duty["blue"] / 100.0
-                v += BLUE_LIGHT[i] * k + (extra_f8 * k if i == 7 else 0)
+                v += BLUE_LIGHT[i] * k + (extra_f8 * k if i == F8 else 0)
             elif led == "amber":
-                k = self.duty["amber"] / 100.0
-                v += AMBER_LIGHT[i] * k + (extra_f7 * k if i == 6 else 0) + (extra_f7 * 0.3 * k if i == 7 else 0)
-            v *= g * random.uniform(0.98, 1.02)
+                v += AMBER_LIGHT[i] * k + (extra_f7 * k if i == F7 else 0) + (extra_f7 * 0.3 * k if i == F8 else 0)
+            v *= g * random.uniform(0.99, 1.01)
             ch.append(max(0, min(FS, int(v))))
         return ch, [1 if v >= FS else 0 for v in ch]
 
-    def _reading(self, src: str, led: str, phase: str | None = None, ch=None, sat=None) -> None:
+    def _reading(self, src: str, led: str, phase: str | None = None, ch=None, sat=None,
+                 duty: int | None = None) -> None:
         if ch is None:
             ch, sat = self._values(led)
         self.reading_seq += 1
         msg = {"t": "reading", "seq": self.reading_seq, "ms": self._ms(), "src": src}
         if phase is not None:
             msg["phase"] = phase
-        msg.update({"led": led, "duty": self.duty.get(led, 0), "gain": GAINS[self.gain],
-                    "fs": FS, "sat": sat, "ch": ch})
+        msg.update({"led": led, "duty": self.duty.get(led, 0) if duty is None else duty,
+                    "gain": GAINS[self.gain], "fs": FS, "sat": sat, "ch": ch})
         self._json(msg)
 
     # ---- command input (same rules as the firmware parser) ----
@@ -246,8 +286,18 @@ class FakeDevice(DeviceLink):
         elif c == Cmd.I2C_SCAN:
             self._line("Scanning I2C...")
             self._line("  Device at 0x39 (AS7341)")
-        elif c in (Cmd.TEST, Cmd.STORE_BLANK):
-            self._start_sequence("blank" if c == Cmd.STORE_BLANK else "sample", now)
+        elif c == Cmd.TEST:
+            self._start_sample(now)
+        elif c == Cmd.CALIBRATE:
+            self._start_calibration(now)
+        elif c == Cmd.CAL_TABLE:
+            if _flash["points"] is None:
+                self._error("bad_argument", "no calibration stored")
+            else:
+                self.dump = [msg for _, msg in sorted(_flash["points"].items(),
+                                                       key=lambda kv: (kv[0][0] != "blue", kv[0][1], kv[0][2]))]
+                self.dump.append(dict(_flash["summary"], src="stored", saved=True))
+            return  # answered with calpt lines, no state
         elif c == Cmd.AUTO_TEST:
             if self.auto:
                 self.auto = False
@@ -257,21 +307,28 @@ class FakeDevice(DeviceLink):
                 self.cycle = False
                 self.auto_t = now - AUTO_MS
         elif c == Cmd.ABORT:
+            if self._calibrating():
+                self.gain = self.user_gain  # the old calibration stays in _flash
             self.seq = None
             self.auto = False
             self.single_due = None
             self.led = "off"
-        elif c == Cmd.CLEAR_BLANK:
-            self.blank = None
+        elif c == Cmd.CLEAR_CAL:
+            _flash["points"] = None
+            _flash["summary"] = None
+            self.dump = []
         elif c == Cmd.HELP:
-            for text in ("", "Bacteria sensor bench firmware 0.2.0 (FAKE DEVICE)",
+            for text in ("", f"Bacteria sensor bench firmware {FW_VER} (FAKE DEVICE)",
                          "LEDs:   b blue, a amber, o off, c cycle, + / - duty, pb<0-100> / pa<0-100>",
                          "Sensor: r read once, m stream on/off, g / G gain down / up, s I2C scan",
-                         "Test:   t test, T auto test, x abort, z store blank, Z clear blank",
+                         "Test:   t test (retests amber-only results), T auto test on/off, x abort",
+                         "Cal:    z calibrate every gain and duty (fake: ~15 s), Z clear,",
+                         "        k send the stored calibration table",
                          "Other:  ? help, v hello"):
                 self._line(text)
         elif c == Cmd.HELLO:
-            self._hello()
+            self._greeting()
+            return
         self._state()
 
     def _cycle_step(self, now: int) -> None:
@@ -279,52 +336,181 @@ class FakeDevice(DeviceLink):
         self.cycle_step = (self.cycle_step + 1) % 4
         self.cycle_t = now
 
-    def _start_sequence(self, kind: str, now: int) -> None:
+    # ---- sequences ----
+
+    def _stop_other_modes(self) -> None:
         self.stream = False
         self.cycle = False
         self.single_due = None
-        if kind == "sample":
-            self.sample = random.choice(SAMPLES)
-            self._line(f"[fake] sample in the box: {self.sample[0]}")
-        else:
-            self._line("[fake] blank: assuming clean water in the box")
-            self.sample = SAMPLES[0]
-        self.seq = {"kind": kind, "phase": 0, "t": now, "raw": [], "sat": False}
+
+    def _start_sample(self, now: int) -> None:
+        self._stop_other_modes()
+        self.sample = random.choice(SAMPLES)
+        self._line(f"[fake] sample in the box: {self.sample[0]}")
+        self.seq = {"kind": "sample", "step": 1, "duty_b": self.duty["blue"],
+                    "duty_a": self.duty["amber"], "phase_ms": SETTLE_MS + SAMPLES_PER_PHASE * READ_MS}
+        self._next_sequence(now)
+
+    def _start_calibration(self, now: int) -> None:
+        self._stop_other_modes()
+        self._line("[fake] calibration: assuming clean water in the box (fast fake clock)")
+        self.sample = SAMPLES[0]
+        self.user_gain = self.gain
+        self.new_points = {}
+        self.seq = {"kind": "cal", "gain": 0, "duty_i": 0, "run": 1, "phase_ms": CAL_PHASE_MS}
+        self._begin_cal_step(now)
+
+    def _begin_cal_step(self, now: int) -> None:
+        seq = self.seq
+        self.gain = seq["gain"]
+        seq["duty_b"] = seq["duty_a"] = CAL_DUTIES[seq["duty_i"]]
+        seq["run"] = 1
+        seq["diffs"] = {"blue": [], "amber": []}
+        seq["psat"] = {"blue": False, "amber": False}
+        self._next_sequence(now)
+
+    def _next_sequence(self, now: int) -> None:
+        self.seq.update({"phase": 0, "t": now, "raw": [], "sat": [False] * 4})
         self.led = PHASE_LED[0]
 
-    def _finish_sequence(self) -> None:
+    def _phase_duty(self, p: int) -> int:
+        led = PHASE_LED[p]
+        return self.seq["duty_b"] if led == "blue" else self.seq["duty_a"] if led == "amber" else 0
+
+    def _test_msg(self, now: int) -> tuple[dict, list[int], list[int]]:
         seq = self.seq
-        self.seq = None
-        self.led = "off"
         self.test_seq += 1
         dark1, blue, dark2, amber = seq["raw"]
         diff_b = [b - d for b, d in zip(blue, dark1)]
         diff_a = [a - d for a, d in zip(amber, dark2)]
-        msg = {"t": "test", "seq": self.test_seq, "ms": self._ms(), "kind": seq["kind"],
-               "gain": GAINS[self.gain], "fs": FS, "duty": dict(self.duty),
-               "n": SAMPLES_PER_PHASE, "sat": seq["sat"], "dark1": dark1, "blue": blue,
-               "dark2": dark2, "amber": amber, "diff_blue": diff_b, "diff_amber": diff_a}
-        if seq["kind"] == "blank":
-            self.blank = (diff_b, diff_a)
-            self._json(msg)
-            return
-        if self.blank is not None:
-            msg["net_blue"] = [d - b for d, b in zip(diff_b, self.blank[0])]
-            msg["net_amber"] = [d - b for d, b in zip(diff_a, self.blank[1])]
+        msg = {"t": "test", "seq": self.test_seq, "ms": self._ms(), "kind": seq["kind"]}
+        if seq["kind"] == "cal":
+            step = seq["gain"] * len(CAL_DUTIES) + seq["duty_i"] + 1
+            steps = len(GAINS) * len(CAL_DUTIES)
+            msg.update({"step": step, "steps": steps, "run": seq["run"], "runs": CAL_RUNS,
+                        "pct": ((step - 1) * CAL_RUNS + seq["run"]) * 100 // (steps * CAL_RUNS)})
+        else:
+            msg.update({"attempt": seq["step"], "max_attempts": MAX_ATTEMPTS})
+        msg.update({"gain": GAINS[self.gain], "fs": FS,
+                    "duty": {"blue": seq["duty_b"], "amber": seq["duty_a"]},
+                    "n": SAMPLES_PER_PHASE, "sat": any(seq["sat"]), "dark1": dark1, "blue": blue,
+                    "dark2": dark2, "amber": amber, "diff_blue": diff_b, "diff_amber": diff_a})
+        return msg, diff_b, diff_a
+
+    def _finish_sequence(self, now: int) -> None:
+        if self.seq["kind"] == "cal":
+            self._finish_cal_run(now)
+        else:
+            self._finish_sample(now)
+
+    def _finish_sample(self, now: int) -> None:
+        seq = self.seq
+        msg, diff_b, diff_a = self._test_msg(now)
+        cal_ok = self._cal_match()
+        if cal_ok:  # canned blank: the stored point's (or lower neighbour's) blank
+            pts = _flash["points"]
+            pb = pts[("blue", self.gain, self.duty["blue"] // 10 - 1)]["blank"]
+            pa = pts[("amber", self.gain, self.duty["amber"] // 10 - 1)]["blank"]
+            msg["net_blue"] = [d - b for d, b in zip(diff_b, pb)]
+            msg["net_amber"] = [d - b for d, b in zip(diff_a, pa)]
         self._json(msg)
 
         # Canned decision for the fake sample (not the firmware rule).
-        name, extra_f8, extra_f7, state, label = self.sample
-        if seq["sat"]:
-            state, label = "uncertain", "Uncertain"
-        chl = int(extra_f8 * self.duty["blue"] / 100 * random.uniform(0.9, 1.1))
-        pc = int(extra_f7 * self.duty["amber"] / 100 * random.uniform(0.9, 1.1))
-        why = {"chl": chl, "pc": pc, "ratio_pct": (pc * 100 // chl) if chl > 0 else 0,
-               "blank": self.blank is not None, "fake_sample": name}
-        if seq["sat"]:
-            why["reason"] = "saturated"
+        name, extra_f8, extra_f7, results = self.sample
+        state, label, reason = results[min(seq["step"], len(results)) - 1]
+        if any(seq["sat"]):
+            state, label, reason = "uncertain", "Uncertain: sensor saturated", "saturated"
+        elif _flash["summary"] is None:
+            state, label, reason = "uncertain", "Uncertain: not calibrated", "not_calibrated"
+        elif not cal_ok:
+            state, label, reason = ("uncertain", "Uncertain: no usable calibration for this gain / duty",
+                                    "no_cal_point")
+        g = GAIN_FACTOR[self.gain] / 64.0
+        chl = int(extra_f8 * self.duty["blue"] / 100 * g * random.uniform(0.9, 1.1))
+        pc = int(extra_f7 * self.duty["amber"] / 100 * g * random.uniform(0.9, 1.1))
+        why = {"chl": chl, "pc": pc, "ratio_pct": (pc * 100 // chl) if chl > 0 else (9999 if pc > 0 else 0)}
+        if cal_ok:
+            why.update({"chl_min": random.randint(30, 60), "pc_min": random.randint(30, 80)})
+        why.update({"ratio_min_pct": 40, "cal": cal_ok, "attempt": seq["step"], "fake_sample": name})
+        if reason:
+            why["reason"] = reason
         self._json({"t": "detect", "test_seq": self.test_seq, "state": state,
                     "label": label, "why": why})
+
+        if state == "retest" and seq["step"] < MAX_ATTEMPTS:
+            seq["step"] += 1
+            self._next_sequence(now)
+        else:
+            self.seq = None
+            self.led = "off"
+
+    def _finish_cal_run(self, now: int) -> None:
+        seq = self.seq
+        msg, diff_b, diff_a = self._test_msg(now)
+        self._json(msg)
+        seq["diffs"]["blue"].append(diff_b)
+        seq["diffs"]["amber"].append(diff_a)
+        sat_b = seq["sat"][0] or seq["sat"][1]
+        sat_a = seq["sat"][2] or seq["sat"][3]
+        seq["psat"]["blue"] |= sat_b
+        seq["psat"]["amber"] |= sat_a
+        if seq["run"] < CAL_RUNS and not (sat_b and sat_a):
+            seq["run"] += 1
+            self._next_sequence(now)
+            return
+
+        # Canned point results: mean of the runs, random noise, made-up threshold.
+        g, di = seq["gain"], seq["duty_i"]
+        for led, seen_ch in (("blue", F3), ("amber", F6)):
+            runs = seq["diffs"][led]
+            blank = [sum(r[i] for r in runs) // len(runs) for i in range(NUM_CH)]
+            if seq["psat"][led]:
+                status = "saturated"
+            elif blank[seen_ch] < 30:
+                status = "weak"
+            else:
+                status = "ok"
+            pt = {"t": "calpt", "led": led, "gain": GAINS[g], "duty": CAL_DUTIES[di], "status": status}
+            if status == "ok":
+                pt["min"] = random.randint(30, 120)
+            pt.update({"blank": blank, "sd": [random.randint(1, 20) for _ in range(NUM_CH)]})
+            self.new_points[(led, g, di)] = pt
+            self._json(pt)
+
+        if seq["psat"]["blue"] and seq["psat"]["amber"]:  # higher duties saturate too: skip
+            for d in range(di + 1, len(CAL_DUTIES)):
+                for led in ("blue", "amber"):
+                    self.new_points[(led, g, d)] = {"status": "saturated", "skipped": True}
+            seq["duty_i"] = len(CAL_DUTIES)
+        else:
+            seq["duty_i"] += 1
+        if seq["duty_i"] >= len(CAL_DUTIES):
+            seq["duty_i"] = 0
+            seq["gain"] += 1
+        if seq["gain"] < len(GAINS):
+            self._begin_cal_step(now)
+        else:
+            self._finish_calibration()
+
+    def _finish_calibration(self) -> None:
+        self.seq = None
+        self.led = "off"
+        self.gain = self.user_gain
+        letter = {"ok": "o", "saturated": "s", "weak": "w"}
+        grids, usable = {}, {}
+        for led in ("blue", "amber"):
+            grids[led] = ["".join(letter[self.new_points.get((led, g, d), {"status": "weak"})["status"]]
+                                  for d in range(len(CAL_DUTIES))) for g in range(len(GAINS))]
+            usable[led] = sum(row.count("o") for row in grids[led])
+        n = usable["blue"] + usable["amber"]
+        summary = {"t": "cal", "src": "run", "ok": True, "reason": "",
+                   "label": f"Calibration passed: {n} of {2 * len(GAINS) * len(CAL_DUTIES)} points usable",
+                   "saved": True, "runs": CAL_RUNS, "fs": FS, "gains": list(GAINS),
+                   "duties": list(CAL_DUTIES), "usable": usable, "blue": grids["blue"],
+                   "amber": grids["amber"]}
+        _flash["points"] = {k: v for k, v in self.new_points.items() if not v.get("skipped")}
+        _flash["summary"] = {k: v for k, v in summary.items() if k != "src"}
+        self._json(summary)
 
     def _tick(self) -> None:
         if not self._open:
@@ -335,18 +521,22 @@ class FakeDevice(DeviceLink):
             self.single_due = None
             self._reading("single", self.led)
 
-        if self.seq is not None and now - self.seq["t"] >= SETTLE_MS + SAMPLES_PER_PHASE * READ_MS:
+        if self.dump:  # "k": one calpt per tick, then the summary
+            self._json(self.dump.pop(0))
+
+        if self.seq is not None and now - self.seq["t"] >= self.seq["phase_ms"]:
             p = self.seq["phase"]
-            ch, sat = self._values(PHASE_LED[p])
+            duty = self._phase_duty(p)
+            ch, sat = self._values(PHASE_LED[p], duty)
             self.seq["raw"].append(ch)
-            self.seq["sat"] = self.seq["sat"] or any(sat)
-            self._reading("test", PHASE_LED[p], PHASES[p], ch, sat)
+            self.seq["sat"][p] = any(sat)
+            self._reading("test", PHASE_LED[p], PHASES[p], ch, sat, duty)
             if p + 1 < len(PHASES):
                 self.seq["phase"] = p + 1
                 self.seq["t"] = now
                 self.led = PHASE_LED[p + 1]
             else:
-                self._finish_sequence()
+                self._finish_sequence(now)
 
         if self.cycle and now - self.cycle_t >= CYCLE_MS:
             self._cycle_step(now)
@@ -357,7 +547,7 @@ class FakeDevice(DeviceLink):
 
         if self.auto and self.seq is None and now - self.auto_t >= AUTO_MS:
             self.auto_t = now
-            self._start_sequence("sample", now)
+            self._start_sample(now)
 
         if self._state_dict() != self.last_state:
             self._state()

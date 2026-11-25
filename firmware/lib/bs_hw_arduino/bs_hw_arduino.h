@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-/* LED pins low (so no bank flashes at boot), PWM setup, Wi-Fi off, I2C start. */
+/* LED pins low (so no bank flashes at boot), PWM setup, Wi-Fi off, I2C start, flash store. */
 void bs_hw_arduino_begin(void);
 
 #ifdef __cplusplus

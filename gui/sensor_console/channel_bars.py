@@ -1,13 +1,14 @@
 """One bar per AS7341 channel, drawn in the colour of its wavelength.
 
-Display only: bar height is value / fs (or a log version of it). Saturation never changes a
-bar's colour; a saturated bar gets a white outline, a SAT badge and a bold value.
+Display only: bar height is value / top, where top = fs / scale divisor (or a log version of
+it). Values above the top are drawn full height with a white arrow (clipped). Saturation never
+changes a bar's colour; a saturated bar gets a white outline, a SAT badge and a bold value.
 """
 
 import math
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from .protocol import CHANNELS, NUM_CH, SEPARATE_ORDER, SPECTRUM_ORDER
@@ -19,7 +20,9 @@ TEXT_DIM = QColor("#9aa0a6")
 SAT_OUTLINE = QColor("#ffffff")
 
 BADGE_H = 18
+ARROW_H = 9      # clip arrow above a bar that goes past the top of the scale
 LABEL_H = 52
+AXIS_W = 46      # room for the scale labels on the left
 GAP_SLOTS = 0.7  # space between the spectrum and the Clear bar, in bar slots
 STALE_OPACITY = 0.4
 
@@ -34,6 +37,7 @@ class ChannelBars(QWidget):
         self._fs = 1
         self._log = False
         self._stale = False
+        self._divisor = 4  # top of the scale = fs / divisor
 
     # ---- public ----
 
@@ -54,6 +58,14 @@ class ChannelBars(QWidget):
         self._log = on
         self.update()
 
+    def set_scale_divisor(self, divisor: int) -> None:
+        """Top of the bars = fs / divisor (1 = full scale). Display only."""
+        self._divisor = max(1, int(divisor))
+        self.update()
+
+    def top_value(self) -> int:
+        return max(1, self._fs // self._divisor)
+
     def set_stale(self, stale: bool) -> None:
         if stale != self._stale:
             self._stale = stale
@@ -63,9 +75,10 @@ class ChannelBars(QWidget):
 
     def _fraction(self, value: int) -> float:
         value = max(0, value)
+        top = self.top_value()
         if self._log:
-            return math.log1p(value) / math.log1p(self._fs)
-        return min(1.0, value / self._fs)
+            return min(1.0, math.log1p(value) / math.log1p(top))
+        return min(1.0, value / top)
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -73,8 +86,8 @@ class ChannelBars(QWidget):
         p.fillRect(self.rect(), BACKGROUND)
 
         margin = 12
-        left, right = margin + 28, self.width() - margin  # room for the scale labels
-        top = margin + BADGE_H + 4
+        left, right = margin + AXIS_W, self.width() - margin
+        top = margin + BADGE_H + ARROW_H + 6
         bottom = self.height() - margin - LABEL_H
         plot_h = max(10, bottom - top)
 
@@ -101,7 +114,13 @@ class ChannelBars(QWidget):
         small = QFont(self.font())
         small.setPointSizeF(max(7.0, small.pointSizeF() - 1.5))
         p.setFont(small)
-        for frac, label in ((0.25, ""), (0.5, ""), (0.75, ""), (1.0, "fs")):
+        top_value = self.top_value()
+        top_label = "fs" if self._divisor == 1 else f"fs/{self._divisor}"
+        if self._log:
+            ticks = ((0.25, ""), (0.5, ""), (0.75, ""), (1.0, top_label))
+        else:
+            ticks = ((0.25, ""), (0.5, str(top_value // 2)), (0.75, ""), (1.0, top_label))
+        for frac, label in ticks:
             y = top + plot_h * (1 - frac)
             p.setPen(QPen(GRID, 1))
             p.drawLine(int(left), int(y), int(right), int(y))
@@ -134,8 +153,11 @@ class ChannelBars(QWidget):
                 p.drawRect(rect)
             p.setOpacity(1.0)
 
+            clipped = self._ch[i] > self.top_value()
+            if clipped:
+                self._draw_clip_arrow(p, cx, top - 3)
             if sat:
-                self._draw_badge(p, cx, bottom - h - 4)
+                self._draw_badge(p, cx, bottom - h - (ARROW_H + 6 if clipped else 4))
 
         # Labels under the bar: name, wavelength, value.
         bold = QFont(self.font())
@@ -155,6 +177,15 @@ class ChannelBars(QWidget):
         p.setFont(bold if sat else normal)
         value = "—" if self._ch is None else str(self._ch[i])
         p.drawText(QRectF(cx - box_w / 2, bottom + 33, box_w, 16), Qt.AlignmentFlag.AlignHCenter, value)
+
+    def _draw_clip_arrow(self, p: QPainter, cx: float, y_bottom: float) -> None:
+        """Small white arrow: the value is above the top of the scale (not saturation)."""
+        w = 12
+        arrow = QPolygonF([QPointF(cx - w / 2, y_bottom), QPointF(cx + w / 2, y_bottom),
+                           QPointF(cx, y_bottom - ARROW_H)])
+        p.setPen(QPen(BACKGROUND, 1))
+        p.setBrush(SAT_OUTLINE)
+        p.drawPolygon(arrow)
 
     def _draw_badge(self, p: QPainter, cx: float, y_bottom: float) -> None:
         font = QFont(self.font())

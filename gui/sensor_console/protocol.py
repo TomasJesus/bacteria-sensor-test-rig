@@ -5,7 +5,7 @@ If the protocol changes, update docs/PROTOCOL.md first, then this file.
 
 from dataclasses import dataclass
 
-PROTO_VERSION = 1
+PROTO_VERSION = 3
 BAUD = 115200
 MAX_LINE = 1024  # firmware -> PC line limit in bytes
 
@@ -49,10 +49,34 @@ T_STATE = "state"
 T_READING = "reading"
 T_TEST = "test"
 T_DETECT = "detect"
+T_CAL = "cal"
+T_CALPT = "calpt"
 T_ERROR = "error"
 
 # Columns of the "test" message, in the order the GUI shows them.
 TEST_COLUMNS = ("dark1", "blue", "dark2", "amber", "diff_blue", "diff_amber", "net_blue", "net_amber")
+
+# Columns of the calibration point details table (fields of a "calpt" message).
+CALPT_COLUMNS = ("blank", "sd")
+
+# Calibration grid (docs/PROTOCOL.md section 2.8). The "cal" summary also sends these; its
+# values win if they differ.
+CAL_GAINS = ("0.5x", "1x", "2x", "4x", "8x", "16x", "32x", "64x", "128x", "256x", "512x")
+CAL_DUTIES = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100)
+
+# "status" of a "calpt" message -> letter used in the "cal" grid strings.
+CALPT_STATUS_LETTER = {"ok": "o", "saturated": "s", "ambient_light": "a", "weak": "w",
+                       "unstable": "u", "none": "-"}
+
+# Status letters of the "cal" grid -> (name, cell colour, text colour).
+CAL_STATUS = {
+    "o": ("ok", "#2e7d32", "#ffffff"),
+    "s": ("saturated", "#c62828", "#ffffff"),
+    "a": ("ambient light", "#6a1b9a", "#ffffff"),
+    "w": ("weak", "#9e9e9e", "#202020"),
+    "u": ("unstable", "#ef6c00", "#ffffff"),
+    "-": ("not measured", "#424242", "#bdbdbd"),
+}
 
 
 class Cmd:
@@ -72,8 +96,9 @@ class Cmd:
     TEST = "t"
     AUTO_TEST = "T"
     ABORT = "x"
-    STORE_BLANK = "z"
-    CLEAR_BLANK = "Z"
+    CALIBRATE = "z"
+    CLEAR_CAL = "Z"
+    CAL_TABLE = "k"
     HELP = "?"
     HELLO = "v"
 
@@ -96,5 +121,6 @@ DETECT_COLORS = {
     "algae": ("#00796b", "#ffffff"),
     "cyano": ("#ad1457", "#ffffff"),
     "uncertain": ("#ffb300", "#202020"),
+    "retest": ("#ef6c00", "#ffffff"),
 }
 STALE_COLORS = ("#9e9e9e", "#202020")

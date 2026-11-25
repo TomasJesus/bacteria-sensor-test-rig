@@ -12,22 +12,28 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSlider,
-    QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QSlider, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
+from .cal_view import CalibrationView
 from .channel_bars import ChannelBars
 from .fake_device import FakeDevice
 from .link import DeviceLink
 from .protocol import (
     CHANNELS, DETECT_COLORS, HELLO_TIMEOUT_S, NUM_CH, PROTO_VERSION, STALE_COLORS,
-    STREAM_STALE_S, T_DETECT, T_ERROR, T_HELLO, T_READING, T_STATE, T_TEST, TEST_COLUMNS, Cmd,
+    STREAM_STALE_S, T_CAL, T_CALPT, T_DETECT, T_ERROR, T_HELLO, T_READING, T_STATE, T_TEST,
+    TEST_COLUMNS, Cmd,
 )
 from .serial_link import SerialLink, available_ports
 
 BLUE_COLOR = "#1565c0"
 AMBER_COLOR = "#ff8f00"
 LOG_MAX_LINES = 3000
+
+# Bar scale choices: (label, divisor). Top of the bars = fs / divisor. Display only.
+BAR_SCALES = (("fs", 1), ("fs/2", 2), ("fs/4", 4), ("fs/8", 8))
+DEFAULT_BAR_SCALE = 2  # index into BAR_SCALES: fs/4
 
 
 def _checked_style(color: str, text: str = "#ffffff") -> str:
@@ -50,6 +56,10 @@ class MainWindow(QMainWindow):
         self.last_detect: dict | None = None
         self.last_seq: int | None = None
         self.lost = 0
+        self.last_cal: dict | None = None
+        self.cal_started_t: float | None = None  # PC time of the first calibration run
+        self.cal_table_asked = False              # "k" sent once this session
+        self.cal_box: QMessageBox | None = None
         self._updating = False        # True while widgets are set from a state message
 
         self._build_ui()
@@ -115,12 +125,23 @@ class MainWindow(QMainWindow):
         header.addWidget(title)
         self.reading_info = QLabel("no reading yet")
         header.addWidget(self.reading_info, 1)
+        header.addWidget(QLabel("Top of bars"))
+        self.scale_combo = QComboBox()
+        for label, divisor in BAR_SCALES:
+            self.scale_combo.addItem(label, divisor)
+        self.scale_combo.setToolTip("Value at the top of the bars. Higher values are clipped (white arrow). "
+                                    "Display only.")
+        header.addWidget(self.scale_combo)
         self.log_scale_check = QCheckBox("Log scale")
         header.addWidget(self.log_scale_check)
         root.addLayout(header)
 
         self.bars = ChannelBars()
         self.log_scale_check.toggled.connect(self.bars.set_log_scale)
+        self.scale_combo.currentIndexChanged.connect(
+            lambda _i: self.bars.set_scale_divisor(self.scale_combo.currentData()))
+        self.scale_combo.setCurrentIndex(DEFAULT_BAR_SCALE)
+        self.bars.set_scale_divisor(self.scale_combo.currentData())
         root.addWidget(self.bars, 3)
 
         # ---- detection banner ----
@@ -135,6 +156,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_log_tab(), "Log")
         self.tabs.addTab(self._build_test_tab(), "Last test")
+        self.tabs.addTab(self._build_cal_tab(), "Calibration")
         root.addWidget(self.tabs, 2)
 
     def _build_led_group(self) -> QGroupBox:
@@ -234,18 +256,26 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.auto_btn, 0, 1)
         lay.addWidget(self.abort_btn, 0, 2)
 
-        self.store_blank_btn = QPushButton("Store blank")
-        self.store_blank_btn.setToolTip("Run a test sequence with clean water and store it as the blank")
-        self.store_blank_btn.clicked.connect(self._on_store_blank)
-        self.clear_blank_btn = QPushButton("Clear blank")
-        self.clear_blank_btn.clicked.connect(lambda: self._cmd(Cmd.CLEAR_BLANK))
-        self.blank_label = QLabel("blank: –")
-        lay.addWidget(self.store_blank_btn, 1, 0)
-        lay.addWidget(self.clear_blank_btn, 1, 1)
-        lay.addWidget(self.blank_label, 1, 2)
+        self.calibrate_btn = QPushButton("Calibrate…")
+        self.calibrate_btn.setToolTip("Clean water in the box: the firmware runs several test sequences, "
+                                      "checks them and saves the calibration")
+        self.calibrate_btn.clicked.connect(self._on_calibrate)
+        self.clear_cal_btn = QPushButton("Clear calibration")
+        self.clear_cal_btn.clicked.connect(self._on_clear_cal)
+        lay.addWidget(self.calibrate_btn, 1, 0)
+        lay.addWidget(self.clear_cal_btn, 1, 1)
 
+        self.cal_label = QLabel("calibration: –")
+        self.cal_label.setTextFormat(Qt.TextFormat.RichText)
+        lay.addWidget(self.cal_label, 2, 0, 1, 3)
         self.busy_label = QLabel("busy: –")
-        lay.addWidget(self.busy_label, 2, 0, 1, 3)
+        lay.addWidget(self.busy_label, 3, 0, 1, 3)
+
+        self.cal_bar = QProgressBar()
+        self.cal_bar.setRange(0, 100)
+        self.cal_bar.setTextVisible(True)
+        self.cal_bar.setVisible(False)
+        lay.addWidget(self.cal_bar, 4, 0, 1, 3)
         return g
 
     def _build_log_tab(self) -> QWidget:
@@ -295,6 +325,11 @@ class MainWindow(QMainWindow):
         self.test_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         lay.addWidget(self.test_table)
         return w
+
+    def _build_cal_tab(self) -> QWidget:
+        self.cal_view = CalibrationView()
+        self.cal_view.request_table.connect(self._request_cal_table)
+        return self.cal_view
 
     # ================================================================== connection
 
@@ -349,6 +384,11 @@ class MainWindow(QMainWindow):
         self.last_detect = None
         self.last_seq = None
         self.lost = 0
+        self.last_cal = None
+        self.cal_started_t = None
+        self.cal_table_asked = False
+        self.cal_view.clear()
+        self.cal_bar.setVisible(False)
         self.bars.clear()
         self.bars.set_stale(False)
         self.reading_info.setText("no reading yet")
@@ -399,6 +439,12 @@ class MainWindow(QMainWindow):
             self._on_test(msg)
         elif t == T_DETECT:
             self._on_detect(msg)
+        elif t == T_CAL:
+            self._on_cal(msg)
+        elif t == T_CALPT:
+            self.cal_view.add_point(msg)
+            if self.show_json_check.isChecked():
+                self._log(f"← {raw}", "#757575")
         elif t == T_ERROR:
             self._log(f"✗ error {msg.get('code', '?')}: {json.dumps(msg.get('msg', ''))}", "#c62828")
         else:
@@ -443,13 +489,20 @@ class MainWindow(QMainWindow):
 
     def _on_test(self, msg: dict) -> None:
         kind = msg.get("kind", "?")
-        self._log(f"← test #{msg.get('seq', '?')} ({kind}) done", "#1565c0")
+        if kind == "cal":
+            step = (f"step {msg.get('step', '?')}/{msg.get('steps', '?')}, "
+                    f"run {msg.get('run', '?')}/{msg.get('runs', '?')}")
+            self._on_cal_progress(msg)
+        else:
+            step = f"attempt {msg.get('attempt', '?')}/{msg.get('max_attempts', '?')}"
+        if kind != "cal" or self.show_json_check.isChecked():  # 550 lines per calibration
+            self._log(f"← test #{msg.get('seq', '?')} ({kind}, {step}) done", "#1565c0")
         has_net = "net_blue" in msg
         self.test_info.setText(
-            f"Test #{msg.get('seq', '?')} · {kind} · gain {msg.get('gain', '?')} · fs {msg.get('fs', '?')} "
+            f"Test #{msg.get('seq', '?')} · {kind} · {step} · gain {msg.get('gain', '?')} · fs {msg.get('fs', '?')} "
             f"· duty blue {msg.get('duty', {}).get('blue', '?')} % / amber {msg.get('duty', {}).get('amber', '?')} % "
             f"· n {msg.get('n', '?')} · saturated: {'yes' if msg.get('sat') else 'no'}"
-            + ("" if has_net or kind == "blank" else " · net: no blank stored"))
+            + ("" if has_net or kind == "cal" else " · net: no usable calibration point"))
         for col, key in enumerate(TEST_COLUMNS):
             values = msg.get(key)
             for row in range(NUM_CH):
@@ -460,11 +513,63 @@ class MainWindow(QMainWindow):
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.test_table.setItem(row, col, item)
 
+    def _on_cal_progress(self, msg: dict) -> None:
+        """Progress bar from the firmware's pct. The time left is a PC-side estimate."""
+        pct = msg.get("pct") if isinstance(msg.get("pct"), int) else 0
+        now = time.monotonic()
+        if msg.get("step") == 1 and msg.get("run") == 1:
+            self.cal_started_t = now
+            self.cal_view.clear_points()
+            self._log("← calibration started", "#2e7d32")
+        left = ""
+        if self.cal_started_t is not None and pct > 0:
+            remaining_s = (now - self.cal_started_t) * (100 - pct) / pct
+            left = f" · about {max(1, round(remaining_s / 60))} min left"
+        duty = msg.get("duty", {}) if isinstance(msg.get("duty"), dict) else {}
+        self.cal_bar.setValue(max(0, min(100, pct)))
+        self.cal_bar.setFormat(f"Calibrating {pct} % · gain {msg.get('gain', '?')} · duty {duty.get('blue', '?')} % "
+                               f"· run {msg.get('run', '?')}/{msg.get('runs', '?')}{left}")
+
     def _on_detect(self, msg: dict) -> None:
         self.last_detect = msg
         self.last_detect_t = time.monotonic()
         self._show_banner(msg, stale=False)
         self._log(f"← detect: {msg.get('state', '?')} · {msg.get('label', '')} · {self._why_text(msg)}", "#ad1457")
+
+    def _on_cal(self, msg: dict) -> None:
+        self.last_cal = msg
+        ok = bool(msg.get("ok"))
+        src = msg.get("src", "?")
+        label = str(msg.get("label", ""))
+        usable = msg.get("usable", {}) if isinstance(msg.get("usable"), dict) else {}
+        self._log(f"← cal ({src}): {'passed' if ok else 'FAILED'} · {label} · usable blue "
+                  f"{usable.get('blue', '?')}, amber {usable.get('amber', '?')} · saved "
+                  f"{json.dumps(msg.get('saved'))}", "#2e7d32" if ok else "#c62828")
+        self.cal_view.set_summary(msg)
+        self._apply_state()
+
+        if src == "run":
+            self.cal_bar.setVisible(False)
+            self._show_cal_result(ok, label)
+        elif ok and not self.cal_table_asked and not self.cal_view.has_points():
+            self._request_cal_table()  # fill the Calibration tab with the stored values
+
+    def _request_cal_table(self) -> None:
+        self.cal_table_asked = True
+        self._cmd(Cmd.CAL_TABLE)
+
+    def _show_cal_result(self, ok: bool, label: str) -> None:
+        """Non-blocking popup with the firmware's verdict (the GUI does not judge it)."""
+        if self.cal_box is not None:
+            self.cal_box.close()
+        text = label
+        if ok:
+            text += ("\n\nEvery gain and LED duty from 10 % to 100 % was calibrated. Settings can be "
+                     "changed freely; the Calibration tab shows which ones are usable.")
+        box = QMessageBox(QMessageBox.Icon.Information if ok else QMessageBox.Icon.Warning,
+                          "Calibration", text, QMessageBox.StandardButton.Ok, self)
+        box.open()
+        self.cal_box = box
 
     # ================================================================== state -> widgets
 
@@ -494,16 +599,37 @@ class MainWindow(QMainWindow):
                 ok_txt = "<span style='color:#2e7d32'>OK</span>" if ok else "<b style='color:#c62828'>NOT FOUND</b>"
                 self.sensor_label.setText(f"sensor: {ok_txt} · fs {s.get('fs', '?')} "
                                           f"· atime {s.get('atime', '?')} / astep {s.get('astep', '?')}")
-                self.blank_label.setText("blank: ✓ stored" if s.get("blank") else "blank: ✗ none")
-                self.busy_label.setText("busy: <b>yes</b>" + (" (auto test)" if s.get("auto") else "")
-                                        if s.get("busy") else "busy: no")
+                self.cal_label.setText(self._cal_text(s))
+                self.cal_bar.setVisible(bool(s.get("calibrating")))
+                duty = s.get("duty", {}) if isinstance(s.get("duty"), dict) else {}
+                self.cal_view.set_current(s.get("gain"), duty.get("blue"), duty.get("amber"))
+                if not s.get("busy"):
+                    busy_txt = "busy: no"
+                elif s.get("calibrating"):
+                    busy_txt = "busy: <b>yes</b> (calibrating)"
+                elif s.get("auto"):
+                    busy_txt = "busy: <b>yes</b> (auto test)"
+                else:
+                    busy_txt = "busy: <b>yes</b>"
+                self.busy_label.setText(busy_txt)
             else:
                 self.sensor_label.setText("sensor: –")
-                self.blank_label.setText("blank: –")
+                self.cal_label.setText("calibration: –")
                 self.busy_label.setText("busy: –")
         finally:
             self._updating = False
         self._update_enabled()
+
+    def _cal_text(self, s: dict) -> str:
+        """Calibration status as the firmware reports it (state message)."""
+        if s.get("calibrating"):
+            return "calibration: <b>running</b> (see progress bar)"
+        if not s.get("cal"):
+            return "calibration: <b style='color:#c62828'>✗ none</b> (detection stays uncertain)"
+        if s.get("cal_match"):
+            return "calibration: <span style='color:#2e7d32'>✓ covers the current gain and duties</span>"
+        return ("calibration: <b style='color:#e65100'>⚠ no usable point for the current gain / "
+                "duties</b> (see Calibration tab)")
 
     def _update_enabled(self) -> None:
         is_open = self.link is not None and self.link.is_open()
@@ -512,8 +638,8 @@ class MainWindow(QMainWindow):
 
         normal = (self.blue_btn, self.amber_btn, self.off_btn, self.cycle_btn, self.blue_slider,
                   self.amber_slider, self.read_btn, self.stream_btn, self.gain_down_btn,
-                  self.gain_up_btn, self.scan_btn, self.test_btn, self.store_blank_btn,
-                  self.clear_blank_btn)
+                  self.gain_up_btn, self.scan_btn, self.test_btn, self.calibrate_btn,
+                  self.clear_cal_btn, self.cal_view.read_btn)
         for w in normal:
             w.setEnabled(ready and not busy)
         for w in (self.auto_btn, self.abort_btn):  # accepted while busy
@@ -606,13 +732,24 @@ class MainWindow(QMainWindow):
             self._cmd(text)
             self.send_edit.clear()
 
-    def _on_store_blank(self) -> None:
+    def _on_calibrate(self) -> None:
+        answer = QMessageBox.information(
+            self, "Calibrate",
+            "Put the sensor in clean water and close the lid.\n\n"
+            "Press OK to start. The firmware then measures every gain and every LED duty from "
+            "10 % to 100 % by itself, checks the results and saves them. This takes about "
+            "15 to 20 minutes; keep the sensor still and the lid closed until it is done.\n\n"
+            "Abort stops it and keeps the previous calibration.",
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Ok:
+            self._cmd(Cmd.CALIBRATE)
+
+    def _on_clear_cal(self) -> None:
         answer = QMessageBox.question(
-            self, "Store blank",
-            "Is the box filled with clean water and the lid closed?\n\n"
-            "The firmware will run one test sequence and store it as the blank.")
+            self, "Clear calibration",
+            "Forget the stored calibration? It is also erased from the firmware's flash.")
         if answer == QMessageBox.StandardButton.Yes:
-            self._cmd(Cmd.STORE_BLANK)
+            self._cmd(Cmd.CLEAR_CAL)
 
     # ================================================================== log
 

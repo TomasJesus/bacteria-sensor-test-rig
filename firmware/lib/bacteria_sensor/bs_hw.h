@@ -42,6 +42,16 @@ bool bs_hw_i2c_probe(uint8_t addr);
 /* Short board identifier, e.g. "d1_mini". */
 const char *bs_hw_board_name(void);
 
+/*
+ * Non-volatile store (a file in flash) for the calibration. One record of up to
+ * BS_HW_STORE_MAX bytes. The module adds its own check value, so load may return garbage
+ * when nothing was ever saved. Both return false if the board has no store or it failed.
+ * Saving may block for a few hundred ms (flash writes); it only happens after a calibration.
+ */
+#define BS_HW_STORE_MAX 16384
+bool bs_hw_store_load(void *data, uint16_t len);
+bool bs_hw_store_save(const void *data, uint16_t len);
+
 #ifdef __cplusplus
 }
 #endif

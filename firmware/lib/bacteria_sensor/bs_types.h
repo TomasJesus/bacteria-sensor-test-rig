@@ -32,6 +32,11 @@ enum {
 /* ---- Gain steps of the AS7341 (index 0..10) ---- */
 #define BS_NUM_GAINS 11
 
+/* ---- Calibration grid: every gain x duty 10, 20, ... 100 % ---- */
+#define BS_CAL_DUTY_STEPS 10
+#define BS_CAL_DUTY_PCT   10   /* duty of step i is (i + 1) * BS_CAL_DUTY_PCT */
+#define BS_CAL_STEPS      (BS_NUM_GAINS * BS_CAL_DUTY_STEPS)
+
 /* ---- LEDs: never both on ---- */
 typedef enum {
     BS_LED_OFF = 0,
@@ -49,8 +54,8 @@ typedef enum {
 } bs_phase_t;
 
 typedef enum {
-    BS_SEQ_SAMPLE = 0, /* normal measurement, gives a detection result */
-    BS_SEQ_BLANK       /* clean water, stored as the blank */
+    BS_SEQ_SAMPLE = 0, /* normal measurement, gives a detection result (retested if needed) */
+    BS_SEQ_CAL         /* calibration in clean water: several sequences, then a bs_cal_result_t */
 } bs_seq_kind_t;
 
 /* ---- Result codes ---- */
@@ -78,27 +83,79 @@ typedef struct {
 /* ---- Result of one test sequence ---- */
 typedef struct {
     bs_seq_kind_t kind;
+    uint8_t  attempt;         /* SAMPLE: 1, 2, ... (retests); CAL: run number 1..runs */
+    uint8_t  attempts_max;    /* SAMPLE: most attempts; CAL: runs per step */
+    uint8_t  step;            /* CAL only: grid step 1..steps */
+    uint8_t  steps;
     uint8_t  gain_index;
     uint16_t fs;
     uint8_t  duty_blue;
     uint8_t  duty_amber;
     uint8_t  n;               /* samples averaged per phase */
     bool     sat;             /* any channel saturated in any phase */
+    bool     phase_sat[BS_NUM_PHASES]; /* ... per phase */
     uint16_t raw[BS_NUM_PHASES][BS_NUM_CH];
     int32_t  diff_blue[BS_NUM_CH];   /* blue - dark1 */
     int32_t  diff_amber[BS_NUM_CH];  /* amber - dark2 */
-    bool     has_net;                /* net_* valid (blank stored, kind SAMPLE) */
-    int32_t  net_blue[BS_NUM_CH];    /* diff_blue - blank diff_blue */
+    bool     has_net;                /* net_* valid (calibration matches, kind SAMPLE) */
+    int32_t  net_blue[BS_NUM_CH];    /* diff_blue - calibration mean diff_blue */
     int32_t  net_amber[BS_NUM_CH];
     uint32_t ms;
 } bs_measurement_t;
 
-/* ---- Stored clean-water blank ---- */
+/* ---- Clean-water calibration (stored in flash through bs_hw_store_*) ---- */
+
+/* Status of one calibrated setting (gain, duty) of one LED. */
+typedef enum {
+    BS_CALPT_NONE = 0,     /* not measured */
+    BS_CALPT_OK,           /* usable */
+    BS_CALPT_SATURATED,    /* a channel saturated */
+    BS_CALPT_AMBIENT,      /* dark Clear too bright: light getting into the box */
+    BS_CALPT_WEAK,         /* hardly any LED light seen (F3 for blue, F6 for amber) */
+    BS_CALPT_UNSTABLE      /* runs too different from each other */
+} bs_calpt_status_t;
+
+/* One setting of one LED. 16-bit values keep the table small enough for flash and RAM. */
 typedef struct {
-    bool    valid;
-    int32_t diff_blue[BS_NUM_CH];
-    int32_t diff_amber[BS_NUM_CH];
-} bs_blank_t;
+    uint8_t  status;              /* bs_calpt_status_t */
+    uint8_t  skipped;             /* 1 = not measured: saturated because a lower duty was */
+    int16_t  mean[BS_NUM_CH];     /* mean diff with clean water ("blank"), clamped to +-32767 */
+    uint16_t sd[BS_NUM_CH];       /* run-to-run standard deviation (noise) */
+} bs_cal_point_t;
+
+/*
+ * The whole calibration. This struct is also the record in the non-volatile store, so it
+ * starts with a header and ends with a check value (bs_sensor.c fills them in).
+ * About 9.3 kB: the module keeps exactly one copy.
+ */
+typedef struct {
+    uint32_t magic;           /* store header */
+    uint16_t version;
+    uint16_t size;
+    bool     valid;           /* at least one usable point per LED */
+    uint8_t  runs;            /* sequences per step */
+    uint16_t fs;              /* full scale the grid was taken with */
+    bs_cal_point_t blue[BS_NUM_GAINS][BS_CAL_DUTY_STEPS];
+    bs_cal_point_t amber[BS_NUM_GAINS][BS_CAL_DUTY_STEPS];
+    uint32_t check;           /* store check value over every byte before it */
+} bs_cal_t;
+
+typedef enum {
+    BS_CAL_OK = 0,
+    BS_CAL_SATURATED,     /* no usable point: everything saturated */
+    BS_CAL_AMBIENT_LIGHT, /* light got into the box */
+    BS_CAL_LED_NOT_SEEN,  /* hardly any LED light reached the sensor */
+    BS_CAL_UNSTABLE       /* runs too different from each other */
+} bs_cal_reason_t;
+
+/* Summary of a calibration, handed out once by bs_take_calibration(). */
+typedef struct {
+    bool            ok;
+    bs_cal_reason_t reason;
+    bool            saved;         /* written to the non-volatile store */
+    uint8_t         usable_blue;   /* points with status OK, out of BS_CAL_STEPS */
+    uint8_t         usable_amber;
+} bs_cal_result_t;
 
 /* ---- Detection ---- */
 typedef enum {
@@ -106,22 +163,36 @@ typedef enum {
     BS_DET_CLEAR,
     BS_DET_ALGAE,
     BS_DET_CYANO,
-    BS_DET_UNCERTAIN
+    BS_DET_UNCERTAIN,
+    BS_DET_RETEST       /* amber-only signal: not final, the module repeats the sequence */
 } bs_det_state_t;
 
 typedef enum {
     BS_REASON_NONE = 0,
-    BS_REASON_SATURATED,      /* a channel saturated: numbers can't be trusted */
-    BS_REASON_NEAR_THRESHOLD, /* a value is within the margin of a threshold */
-    BS_REASON_NO_CHLOROPHYLL  /* phycocyanin signal without chlorophyll: implausible */
+    BS_REASON_SATURATED,       /* a channel saturated: numbers can't be trusted */
+    BS_REASON_NEAR_THRESHOLD,  /* a value is within the margin of a threshold */
+    BS_REASON_AMBER_ONLY,      /* signal under amber but not blue: likely reflection */
+    BS_REASON_NOT_CALIBRATED,  /* no clean-water calibration stored */
+    BS_REASON_NO_CAL_POINT     /* calibration has no usable point for this gain / duty */
 } bs_det_reason_t;
 
 typedef struct {
-    int32_t chl_min;       /* minimum chlorophyll signal (counts) */
-    int32_t pc_min;        /* minimum phycocyanin signal (counts) */
+    /* Thresholds come from the calibration: max(min_signal, k_sigma * sd, drift_pct * blank). */
+    int32_t min_signal;    /* lowest threshold in counts, whatever the noise */
+    int32_t k_sigma;       /* threshold in standard deviations of the clean-water noise */
+    int32_t drift_pct;     /* threshold as percent of the clean-water level (LED drift) */
     int32_t ratio_min_pct; /* minimum pc / chl in percent for "cyano" */
     int32_t margin_pct;    /* +/- band around each threshold that gives "uncertain" */
+    uint8_t max_attempts;  /* sample sequences per test when the result is amber-only */
 } bs_detect_cfg_t;
+
+typedef struct {
+    uint8_t runs;            /* sequences per grid step */
+    int32_t max_dark_pct;    /* dark Clear reading above this percent of fs: ambient light */
+    int32_t min_led_counts;  /* blue F3 / amber F6 diff below this: point is "weak" */
+    int32_t max_sd_pct;      /* chl / pc channel noise above this percent of its level ... */
+    int32_t max_sd_counts;   /* ... and above this many counts: unstable */
+} bs_cal_cfg_t;
 
 typedef struct {
     bs_det_state_t  state;
@@ -129,7 +200,10 @@ typedef struct {
     int32_t chl;        /* chlorophyll signal used */
     int32_t pc;         /* phycocyanin signal used */
     int32_t ratio_pct;  /* pc * 100 / chl, capped */
-    bool    used_blank; /* signals came from net_* (blank subtracted) */
+    int32_t chl_min;    /* thresholds used (0 if not calibrated) */
+    int32_t pc_min;
+    bool    used_cal;   /* signals came from net_* (calibration subtracted) */
+    uint8_t attempt;    /* which attempt of this test (1 = first) */
 } bs_detection_t;
 
 /* ---- Module configuration ---- */
@@ -142,6 +216,7 @@ typedef struct {
     uint16_t settle_ms;       /* wait after switching LEDs before reading */
     uint8_t  samples_per_phase;
     bs_detect_cfg_t detect;
+    bs_cal_cfg_t    cal;
 } bs_config_t;
 
 #ifdef __cplusplus

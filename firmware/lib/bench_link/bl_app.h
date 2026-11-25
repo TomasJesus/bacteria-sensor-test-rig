@@ -19,12 +19,13 @@ extern "C" {
 #endif
 
 #define BL_FW_NAME  "sensor-test"
-#define BL_FW_VER   "0.2.0"
-#define BL_PROTO    1
+#define BL_FW_VER   "0.4.0"
+#define BL_PROTO    3
 
 #define BL_CYCLE_STEP_MS 2000 /* LED cycle: time per step */
 #define BL_STREAM_MS     200  /* stream: time between readings (about 5 Hz) */
 #define BL_AUTO_MS       5000 /* auto test: time from one sequence start to the next */
+#define BL_DUMP_MS       25   /* 'k': time between calpt lines, so other messages get through */
 
 /* Writes one complete line (data ends with '\n'). Must send all bytes. */
 typedef void (*bl_write_fn)(const char *data, size_t len);

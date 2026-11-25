@@ -9,6 +9,7 @@
 
 #include "bl_json.h"
 #include "bl_parse.h"
+#include "bs_cal.h"
 #include "bs_detect.h"
 #include "bs_hw.h"
 #include "bs_sensor.h"
@@ -24,7 +25,9 @@ typedef struct {
     bool     stream;
     bool     busy;
     bool     auto_on;
-    bool     blank;
+    bool     calibrating;
+    bool     cal;
+    bool     cal_match;
     uint8_t  gain_index;
     bool     sensor_ok;
 } snapshot_t;
@@ -44,6 +47,9 @@ static struct {
     uint32_t auto_t;
 
     bool     pending_single; /* next single reading came from 'r', not the stream */
+
+    int      dump_idx;       /* 'k': next calpt to send (0 .. 2 * BS_CAL_STEPS), -1 = none */
+    uint32_t dump_t;
     uint32_t reading_seq;
     uint32_t test_seq;
 
@@ -104,7 +110,9 @@ static void take_snapshot(snapshot_t *s)
     s->stream     = a.stream;
     s->busy       = is_busy();
     s->auto_on    = a.auto_on;
-    s->blank      = bs_has_blank();
+    s->calibrating = bs_calibrating();
+    s->cal        = bs_has_calibration();
+    s->cal_match  = bs_calibration_matches();
     s->gain_index = bs_get_gain_index();
     s->sensor_ok  = bs_sensor_ok();
 }
@@ -113,7 +121,8 @@ static bool snapshot_equal(const snapshot_t *x, const snapshot_t *y)
 {
     return x->led == y->led && x->duty_blue == y->duty_blue && x->duty_amber == y->duty_amber
         && x->cycle == y->cycle && x->stream == y->stream && x->busy == y->busy
-        && x->auto_on == y->auto_on && x->blank == y->blank
+        && x->auto_on == y->auto_on && x->calibrating == y->calibrating
+        && x->cal == y->cal && x->cal_match == y->cal_match
         && x->gain_index == y->gain_index && x->sensor_ok == y->sensor_ok;
 }
 
@@ -146,7 +155,9 @@ static void send_state(void)
     bl_json_bool(&j, "busy", s.busy);
     bl_json_bool(&j, "auto", s.auto_on);
     bl_json_int(&j, "auto_ms", BL_AUTO_MS);
-    bl_json_bool(&j, "blank", s.blank);
+    bl_json_bool(&j, "calibrating", s.calibrating);
+    bl_json_bool(&j, "cal", s.cal);
+    bl_json_bool(&j, "cal_match", s.cal_match);
     bl_json_str(&j, "gain", bs_gain_name(s.gain_index));
     bl_json_int(&j, "atime", bs_get_atime());
     bl_json_int(&j, "astep", bs_get_astep());
@@ -208,7 +219,19 @@ static void send_test(const bs_measurement_t *m)
     bl_json_begin(&j, "test");
     bl_json_int(&j, "seq", (long)a.test_seq);
     bl_json_int(&j, "ms", (long)m->ms);
-    bl_json_str(&j, "kind", m->kind == BS_SEQ_BLANK ? "blank" : "sample");
+    if (m->kind == BS_SEQ_CAL) {
+        bl_json_str(&j, "kind", "cal");
+        bl_json_int(&j, "step", m->step);
+        bl_json_int(&j, "steps", m->steps);
+        bl_json_int(&j, "run", m->attempt);
+        bl_json_int(&j, "runs", m->attempts_max);
+        bl_json_int(&j, "pct", (long)(((uint32_t)(m->step - 1) * m->attempts_max + m->attempt)
+                                       * 100UL / ((uint32_t)m->steps * m->attempts_max)));
+    } else {
+        bl_json_str(&j, "kind", "sample");
+        bl_json_int(&j, "attempt", m->attempt);
+        bl_json_int(&j, "max_attempts", m->attempts_max);
+    }
     bl_json_str(&j, "gain", bs_gain_name(m->gain_index));
     bl_json_int(&j, "fs", m->fs);
     bl_json_obj_begin(&j, "duty");
@@ -237,20 +260,111 @@ static void send_detect(const bs_detection_t *d)
     bl_json_begin(&j, "detect");
     bl_json_int(&j, "test_seq", (long)a.test_seq);
     bl_json_str(&j, "state", bs_det_state_name(d->state));
-    bl_json_str(&j, "label", bs_det_state_label(d->state));
+    bl_json_str(&j, "label", bs_det_label(d));
     bl_json_obj_begin(&j, "why");
     bl_json_int(&j, "chl", (long)d->chl);
     bl_json_int(&j, "pc", (long)d->pc);
     bl_json_int(&j, "ratio_pct", (long)d->ratio_pct);
-    bl_json_int(&j, "chl_min", (long)cfg->chl_min);
-    bl_json_int(&j, "pc_min", (long)cfg->pc_min);
+    if (d->used_cal) {
+        bl_json_int(&j, "chl_min", (long)d->chl_min);
+        bl_json_int(&j, "pc_min", (long)d->pc_min);
+    }
     bl_json_int(&j, "ratio_min_pct", (long)cfg->ratio_min_pct);
-    bl_json_bool(&j, "blank", d->used_blank);
+    bl_json_bool(&j, "cal", d->used_cal);
+    bl_json_int(&j, "attempt", d->attempt);
     if (d->reason != BS_REASON_NONE) {
         bl_json_str(&j, "reason", bs_det_reason_name(d->reason));
     }
     bl_json_obj_end(&j);
     send_json();
+}
+
+/* One grid point of the calibration (docs/PROTOCOL.md section 2.8). */
+static void send_calpt(bs_led_t led, uint8_t gain, uint8_t duty_step)
+{
+    const bs_cal_point_t *p = bs_cal_point(bs_get_calibration(), led, gain, duty_step);
+    const bs_detect_cfg_t *dcfg = &bs_get_config()->detect;
+    int sig = (led == BS_LED_BLUE) ? BS_CHL_CHANNEL : BS_PC_CHANNEL;
+    if (p == NULL) return;
+
+    bl_json_begin(&j, "calpt");
+    bl_json_str(&j, "led", led == BS_LED_BLUE ? "blue" : "amber");
+    bl_json_str(&j, "gain", bs_gain_name(gain));
+    bl_json_int(&j, "duty", (duty_step + 1) * BS_CAL_DUTY_PCT);
+    bl_json_str(&j, "status", bs_calpt_status_name((bs_calpt_status_t)p->status));
+    if (p->status == BS_CALPT_OK) {
+        bl_json_int(&j, "min", (long)bs_cal_threshold(p->mean[sig], p->sd[sig], dcfg));
+    }
+    bl_json_i16_array(&j, "blank", p->mean, BS_NUM_CH);
+    bl_json_u16_array(&j, "sd", p->sd, BS_NUM_CH);
+    send_json();
+}
+
+/* Summary with the status grid. src: "run" (just finished) or "stored". */
+static void send_cal(const bs_cal_result_t *r, const char *src)
+{
+    const bs_cal_t *c = bs_get_calibration();
+    bool with_grid = r->ok || strcmp(src, "stored") == 0; /* after a failed run: old table */
+    char label[96];
+    char row[BS_CAL_DUTY_STEPS + 1];
+    int k, g, d;
+
+    if (r->ok) {
+        snprintf(label, sizeof(label), "Calibration passed: %d of %d points usable",
+                 r->usable_blue + r->usable_amber, 2 * BS_CAL_STEPS);
+    } else {
+        snprintf(label, sizeof(label), "%s", bs_cal_reason_label(r->reason));
+    }
+
+    bl_json_begin(&j, "cal");
+    bl_json_str(&j, "src", src);
+    bl_json_bool(&j, "ok", r->ok);
+    bl_json_str(&j, "reason", bs_cal_reason_name(r->reason));
+    bl_json_str(&j, "label", label);
+    bl_json_bool(&j, "saved", r->saved);
+    bl_json_int(&j, "runs", c->runs);
+    bl_json_int(&j, "fs", c->fs);
+    bl_json_arr_begin(&j, "gains");
+    for (g = 0; g < BS_NUM_GAINS; g++) bl_json_arr_str(&j, bs_gain_name((uint8_t)g));
+    bl_json_arr_end(&j);
+    bl_json_arr_begin(&j, "duties");
+    for (d = 0; d < BS_CAL_DUTY_STEPS; d++) bl_json_arr_int(&j, (d + 1) * BS_CAL_DUTY_PCT);
+    bl_json_arr_end(&j);
+    bl_json_obj_begin(&j, "usable");
+    bl_json_int(&j, "blue", r->usable_blue);
+    bl_json_int(&j, "amber", r->usable_amber);
+    bl_json_obj_end(&j);
+    for (k = 0; k < 2 && with_grid; k++) {
+        bs_led_t led = (k == 0) ? BS_LED_BLUE : BS_LED_AMBER;
+        bl_json_arr_begin(&j, k == 0 ? "blue" : "amber");
+        for (g = 0; g < BS_NUM_GAINS; g++) {
+            for (d = 0; d < BS_CAL_DUTY_STEPS; d++) {
+                row[d] = bs_calpt_status_letter(
+                    (bs_calpt_status_t)bs_cal_point(c, led, (uint8_t)g, (uint8_t)d)->status);
+            }
+            row[BS_CAL_DUTY_STEPS] = '\0';
+            bl_json_arr_str(&j, row);
+        }
+        bl_json_arr_end(&j);
+    }
+    send_json();
+}
+
+static void send_stored_cal(void)
+{
+    bs_cal_result_t r;
+    if (!bs_has_calibration()) return;
+    bs_cal_summarize(bs_get_calibration(), &r);
+    r.saved = true;
+    send_cal(&r, "stored");
+}
+
+/* hello, state and (if one is stored) the calibration: what a GUI needs after connecting. */
+static void send_greeting(void)
+{
+    send_hello();
+    send_state();
+    send_stored_cal();
 }
 
 static void print_help(void)
@@ -259,7 +373,9 @@ static void print_help(void)
     text("Bacteria sensor bench firmware %s (protocol %d, see docs/PROTOCOL.md)", BL_FW_VER, BL_PROTO);
     text("LEDs:   b blue, a amber, o off, c cycle, + / - duty of lit bank, pb<0-100> / pa<0-100>");
     text("Sensor: r read once, m stream on/off, g / G gain down / up, s I2C scan");
-    text("Test:   t test sequence, T auto test on/off, x abort, z store blank (clean water), Z clear blank");
+    text("Test:   t test (retests amber-only results), T auto test on/off, x abort");
+    text("Cal:    z calibrate every gain and duty (clean water in the box, ~17 min), Z clear,");
+    text("        k send the stored calibration table");
     text("Other:  ? help, v hello");
 }
 
@@ -410,7 +526,7 @@ static void handle_command(const bl_cmd_t *c, uint32_t now)
         break;
 
     case 't': start_sequence(BS_SEQ_SAMPLE); break;
-    case 'z': start_sequence(BS_SEQ_BLANK);  break;
+    case 'z': start_sequence(BS_SEQ_CAL);    break;
 
     case 'T':
         if (a.auto_on) {
@@ -434,8 +550,18 @@ static void handle_command(const bl_cmd_t *c, uint32_t now)
         send_state();
         break;
 
+    case 'k':
+        if (!bs_has_calibration()) {
+            send_error("bad_argument", "no calibration stored");
+            break;
+        }
+        a.dump_idx = 0;
+        a.dump_t = now - BL_DUMP_MS;
+        break;
+
     case 'Z':
-        bs_clear_blank();
+        a.dump_idx = -1;
+        bs_clear_calibration();
         send_state();
         break;
 
@@ -445,8 +571,7 @@ static void handle_command(const bl_cmd_t *c, uint32_t now)
         break;
 
     case 'v':
-        send_hello();
-        send_state();
+        send_greeting();
         break;
 
     default:
@@ -461,6 +586,7 @@ void bl_app_init(bl_write_fn write, const bs_config_t *cfg)
 {
     memset(&a, 0, sizeof(a));
     a.write = write;
+    a.dump_idx = -1;
     bl_parser_init(&a.parser);
 
     /* Empty line first: ends any boot noise line, so hello starts on a fresh line. */
@@ -469,8 +595,7 @@ void bl_app_init(bl_write_fn write, const bs_config_t *cfg)
     if (!bs_init(cfg)) {
         text("AS7341 not found. Check wiring, then type s to scan and retry.");
     }
-    send_hello();
-    send_state();
+    send_greeting();
 }
 
 void bl_app_feed(char c)
@@ -485,6 +610,8 @@ void bl_app_update(uint32_t now_ms)
 {
     bs_reading_t r;
     bs_detection_t d;
+    bs_cal_result_t cal;
+    uint8_t step_gain, step_duty;
     bs_result_t err;
 
     bs_update(now_ms);
@@ -498,6 +625,35 @@ void bl_app_update(uint32_t now_ms)
         send_test(&meas);
         if (meas.kind == BS_SEQ_SAMPLE) {
             send_detect(&d);
+        }
+    }
+
+    if (bs_take_cal_step(&step_gain, &step_duty)) {
+        send_calpt(BS_LED_BLUE, step_gain, step_duty);
+        send_calpt(BS_LED_AMBER, step_gain, step_duty);
+    }
+
+    if (bs_take_calibration(&cal)) {
+        send_cal(&cal, "run");
+    }
+
+    /* 'k': one measured grid point per BL_DUMP_MS, then the summary. */
+    if (a.dump_idx >= 0 && (uint32_t)(now_ms - a.dump_t) >= BL_DUMP_MS) {
+        a.dump_t = now_ms;
+        while (a.dump_idx < 2 * BS_CAL_STEPS) {
+            int i = a.dump_idx++;
+            bs_led_t led = (i < BS_CAL_STEPS) ? BS_LED_BLUE : BS_LED_AMBER;
+            uint8_t g = (uint8_t)((i % BS_CAL_STEPS) / BS_CAL_DUTY_STEPS);
+            uint8_t ds = (uint8_t)(i % BS_CAL_DUTY_STEPS);
+            const bs_cal_point_t *p = bs_cal_point(bs_get_calibration(), led, g, ds);
+            if (p->status != BS_CALPT_NONE && !p->skipped) { /* measured points only */
+                send_calpt(led, g, ds);
+                break;
+            }
+        }
+        if (a.dump_idx >= 2 * BS_CAL_STEPS) {
+            a.dump_idx = -1;
+            send_stored_cal();
         }
     }
 

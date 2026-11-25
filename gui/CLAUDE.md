@@ -11,7 +11,10 @@
 - `protocol.py`: constants from docs/PROTOCOL.md (channels + bar colours, commands, banner colours).
 - `link.py`: `DeviceLink` base class (signals + shared line/JSON handling).
 - `serial_link.py`: real port, reader thread. `fake_device.py`: simulated firmware.
-- `channel_bars.py`: custom-painted bars. `main_window.py`: everything else in the window.
+- `channel_bars.py`: custom-painted bars. `cal_view.py`: Calibration tab (status grid per LED,
+  point details). `main_window.py`: everything else in the window.
+- The fake device's calibration runs on a fast clock (~15 s, 2 runs per step); the real one
+  takes ~17 minutes.
 
 ## Checking without a screen
 - Run the window headless with `QT_QPA_PLATFORM=offscreen` (set `QT_QPA_FONTDIR=C:\Windows\Fonts`
@@ -23,8 +26,8 @@
 - `serial_link` and `fake_device` share one interface. The window must not know which it has.
 - Serial reading happens off the GUI thread and reaches widgets only via Qt signals.
 - Decode serial bytes with `errors="replace"`. Bad JSON goes to the log, never crashes.
-- Allowed display transforms: scale to `fs`, log scale, colours, stale timers. Nothing that
-  derives new values from readings (no averaging, diffs, thresholds).
+- Allowed display transforms: scale to a fraction of `fs`, clipping, log scale, colours, stale
+  timers. Nothing that derives new values from readings (no averaging, diffs, thresholds).
 - `fake_device` imitates the firmware's behaviour (state, busy refusals, errors) with canned or
   random data. It does not reimplement the detection rule.
 - New dependencies go in `requirements.txt`.

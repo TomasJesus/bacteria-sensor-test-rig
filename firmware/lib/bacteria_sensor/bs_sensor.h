@@ -5,11 +5,15 @@
  *
  * Usage (bench firmware or boat firmware):
  *   bs_config_t cfg;  bs_default_config(&cfg);  bs_init(&cfg);
+ *   once, in clean water:  bs_start_sequence(BS_SEQ_CAL);  wait for bs_take_calibration()
+ *                          (walks every gain x duty 10..100 %, about 17 minutes)
  *   loop:  bs_update(now_ms);
  *          bs_start_sequence(BS_SEQ_SAMPLE) when a measurement is wanted;
- *          if (bs_take_result(&m, &d)) { ... use / log d.state ... }
+ *          if (bs_take_result(&m, &d) && d.state != BS_DET_RETEST) { ... use / log d.state ... }
  *
  * Results are handed out once: each bs_take_* returns true once per new item.
+ * The calibration is kept in the board's non-volatile store (bs_hw_store_*) and loaded by
+ * bs_init(). It covers every gain and duty step, so settings can change freely afterwards.
  */
 #ifndef BS_SENSOR_H
 #define BS_SENSOR_H
@@ -21,11 +25,11 @@ extern "C" {
 #endif
 
 /* Defaults: ATIME 29, ASTEP 599 (~50 ms per half reading), gain 64x, duty 50/50 %,
-   settle 20 ms, 4 samples per phase, placeholder detection thresholds. */
+   settle 20 ms, 4 samples per phase, placeholder detection and calibration settings. */
 void bs_default_config(bs_config_t *cfg);
 
-/* LEDs off, start the sensor. Returns false if the AS7341 did not answer (module still
-   works for LEDs; bs_retry_sensor() can try again). */
+/* LEDs off, load the stored calibration, start the sensor. Returns false if the AS7341 did
+   not answer (module still works for LEDs; bs_retry_sensor() can try again). */
 bool bs_init(const bs_config_t *cfg);
 
 /* Call as often as possible (every loop()). */
@@ -51,20 +55,33 @@ bs_result_t bs_retry_sensor(void);                /* re-run sensor init (not whi
 bs_result_t bs_request_reading(void);   /* ok if one is already pending */
 bool        bs_reading_pending(void);   /* a single reading is in progress */
 
-/* ---- Test sequence: dark1 -> blue -> dark2 -> amber, LEDs off afterwards ---- */
+/* ---- Test sequence: dark1 -> blue -> dark2 -> amber, LEDs off afterwards ----
+   SAMPLE: one test; repeated automatically while the result is amber-only (BS_DET_RETEST),
+           up to cfg.detect.max_attempts sequences.
+   CAL:    the calibration grid: for every gain and duty step (both LEDs at that duty),
+           cfg.cal.runs sequences with clean water. The gain steps through all values and is
+           set back afterwards. If the grid has usable points it replaces the stored one. */
 bs_result_t bs_start_sequence(bs_seq_kind_t kind);
-bool        bs_sequence_running(void);
+bool        bs_sequence_running(void);  /* a SAMPLE or CAL job is running */
+bool        bs_calibrating(void);       /* a CAL job is running */
 void        bs_abort(void);             /* stop sequence / pending reading, LEDs off */
 
-/* ---- Blank (clean water) ---- */
-bool        bs_has_blank(void);
-bs_result_t bs_clear_blank(void);
+/* ---- Calibration (clean water) ---- */
+bool            bs_has_calibration(void);      /* a passed calibration is stored */
+bool            bs_calibration_matches(void);  /* ... and has usable points for the current gain and duties */
+const bs_cal_t *bs_get_calibration(void);
+bs_result_t     bs_clear_calibration(void);    /* also erases it from the store */
 
 /* ---- Outputs, each handed out once ---- */
 /* A finished reading: a single reading, or one phase of a sequence (from_sequence = true). */
 bool bs_take_reading(bs_reading_t *out);
-/* A finished sequence. For BS_SEQ_BLANK, d->state is BS_DET_NO_DATA and the blank is stored. */
+/* A finished sequence (one per attempt / calibration run). For BS_SEQ_CAL, d->state is
+   BS_DET_NO_DATA. For SAMPLE, BS_DET_RETEST means another sequence of this test follows. */
 bool bs_take_result(bs_measurement_t *m, bs_detection_t *d);
+/* A calibration grid step finished: its blue and amber points are in bs_get_calibration(). */
+bool bs_take_cal_step(uint8_t *gain_index, uint8_t *duty_step);
+/* A finished calibration (passed or failed). */
+bool bs_take_calibration(bs_cal_result_t *out);
 /* An error that happened inside bs_update() (e.g. BS_ERR_SENSOR_TIMEOUT), else BS_OK. */
 bs_result_t bs_take_error(void);
 
