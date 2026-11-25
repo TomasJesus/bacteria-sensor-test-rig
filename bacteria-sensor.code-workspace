@@ -1,0 +1,17 @@
+{
+  "folders": [
+    { "name": "repo root", "path": "." },
+    { "path": "firmware" },
+    { "path": "gui" }
+  ],
+  "settings": {
+    "python.defaultInterpreterPath": "${workspaceFolder:gui}/.venv/Scripts/python.exe",
+    "python.terminal.activateEnvironment": true
+  },
+  "extensions": {
+    "recommendations": [
+      "platformio.platformio-ide",
+      "ms-python.python"
+    ]
+  }
+}

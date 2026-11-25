@@ -1,0 +1,23 @@
+# gui/
+
+## Commands (run in this folder, Windows paths; on macOS/Linux use `.venv/bin/python`)
+- Setup: `python -m venv .venv` then `.venv\Scripts\python -m pip install -r requirements.txt`.
+- Run: `.venv\Scripts\python -m sensor_console --fake` (simulated device, safe to run any time).
+- Real device: `.venv\Scripts\python -m sensor_console`. Opens a COM port, so only when asked.
+- List ports (does not open them): `.venv\Scripts\python -m serial.tools.list_ports -v`.
+
+## Layout (package `sensor_console/`, see docs/PLAN.md section 6)
+- `__main__.py` entry point and `--fake` flag. Currently a placeholder.
+- Planned: `protocol.py` (constants from docs/PROTOCOL.md only), `serial_link.py`,
+  `fake_device.py`, `main_window.py`.
+
+## Rules
+- All protocol names, channel names, wavelengths and command strings live in `protocol.py`.
+- `serial_link` and `fake_device` share one interface. The window must not know which it has.
+- Serial reading happens off the GUI thread and reaches widgets only via Qt signals.
+- Decode serial bytes with `errors="replace"`. Bad JSON goes to the log, never crashes.
+- Allowed display transforms: scale to `fs`, log scale, colours, stale timers. Nothing that
+  derives new values from readings (no averaging, diffs, thresholds).
+- `fake_device` imitates the firmware's behaviour (state, busy refusals, errors) with canned or
+  random data. It does not reimplement the detection rule.
+- New dependencies go in `requirements.txt`.
