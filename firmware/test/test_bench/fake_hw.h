@@ -16,6 +16,7 @@ typedef struct {
     uint8_t  gain_index;
     int      ambient;        /* extra Clear counts at all times (light getting into the box) */
     int      jitter;         /* F7/F8 under light: +jitter on even sequences, -jitter on odd */
+    int      ramp;           /* extra F8 under blue per reading since the LED went on */
     bool     store_ok;       /* false: the non-volatile store fails */
     int      store_saves;    /* number of bs_hw_store_save() calls */
 } fake_hw_t;

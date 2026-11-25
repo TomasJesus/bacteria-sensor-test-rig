@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define BL_LINE_MAX 1024 /* protocol limit, including the final '\n' */
+#define BL_LINE_MAX 1536 /* protocol limit, including the final '\n' */
 
 typedef struct {
     char   buf[BL_LINE_MAX + 1];

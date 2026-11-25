@@ -8,12 +8,13 @@ import html
 import json
 import time
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QPixmap
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QSlider, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget,
+    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QSlider, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
 from .cal_view import CalibrationView
@@ -21,11 +22,12 @@ from .channel_bars import ChannelBars
 from .fake_device import FakeDevice
 from .link import DeviceLink
 from .protocol import (
-    CHANNELS, DETECT_COLORS, HELLO_TIMEOUT_S, NUM_CH, PROTO_VERSION, STALE_COLORS,
+    CHANNELS, DETECT_COLORS, HELLO_TIMEOUT_S, NUM_CH, PROTO_VERSION, SAMPLE_LABELS, STALE_COLORS,
     STREAM_STALE_S, T_CAL, T_CALPT, T_DETECT, T_ERROR, T_HELLO, T_READING, T_STATE, T_TEST,
-    TEST_COLUMNS, Cmd,
+    TEST_COLUMNS, VOTE_NAMES, Cmd,
 )
 from .serial_link import SerialLink, available_ports
+from .session_log import SessionLog
 
 BLUE_COLOR = "#1565c0"
 AMBER_COLOR = "#ff8f00"
@@ -41,8 +43,10 @@ def _checked_style(color: str, text: str = "#ffffff") -> str:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, start_fake: bool = False, port: str | None = None):
+    def __init__(self, start_fake: bool = False, port: str | None = None, log_dir: str | None = None):
         super().__init__()
+        self.session = SessionLog(log_dir)  # log_YYMMDD_hhmmss.txt, opened now
+        self.label_set_t: float | None = None  # PC time the sample label was last set
         self.setWindowTitle("Bacteria sensor test console")
         self.resize(1100, 760)
 
@@ -72,6 +76,14 @@ class MainWindow(QMainWindow):
 
         self._update_enabled()
         self._update_status()
+
+        if self.session.ok:
+            self.session.write("INFO", "console started" + (" with --fake" if start_fake else ""))
+            self._log(f"● saving the session log to {self.session.path}", "#2e7d32")
+        else:
+            self._log(f"⚠ could not create the session log in {self.session.folder}: {self.session.error}",
+                      "#c62828")
+        self._update_log_label()
 
         if start_fake:
             self.fake_check.setChecked(True)
@@ -115,6 +127,7 @@ class MainWindow(QMainWindow):
         groups.addWidget(self._build_sensor_group(), 3)
         groups.addWidget(self._build_test_group(), 4)
         root.addLayout(groups)
+        root.addWidget(self._build_sample_group())
 
         # ---- channel bars ----
         header = QHBoxLayout()
@@ -278,6 +291,60 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.cal_bar, 4, 0, 1, 3)
         return g
 
+    def _build_sample_group(self) -> QGroupBox:
+        """What is in the box, as the user says. Only written to the session log."""
+        g = QGroupBox("Sample in the box (for the log file)")
+        lay = QHBoxLayout(g)
+        self.label_group = QButtonGroup(self)
+        self.label_group.setExclusive(True)
+        self.label_buttons: dict[str, QPushButton] = {}
+        for key, text in SAMPLE_LABELS:
+            btn = QPushButton(text)
+            btn.setCheckable(True)
+            btn.setStyleSheet(_checked_style("#37474f"))
+            btn.setToolTip(f"Mark everything from now on as '{key}' in the log file")
+            btn.clicked.connect(lambda _checked=False, k=key: self._on_label(k))
+            self.label_group.addButton(btn)
+            self.label_buttons[key] = btn
+            lay.addWidget(btn)
+        self.label_info = QLabel("no sample label yet")
+        self.label_info.setToolTip("Fluorescence depends on the cells' recent light history: keep the lid "
+                                   "closed a few minutes after putting a sample in, before testing.")
+        lay.addWidget(self.label_info, 1)
+        self.note_edit = QLineEdit()
+        self.note_edit.setPlaceholderText("note for the log, e.g. fresh water, stirred")
+        self.note_edit.setMaximumWidth(280)
+        self.note_edit.returnPressed.connect(self._on_note)
+        lay.addWidget(self.note_edit)
+        note_btn = QPushButton("Add note")
+        note_btn.clicked.connect(self._on_note)
+        lay.addWidget(note_btn)
+        return g
+
+    def _on_label(self, key: str) -> None:
+        if key == self.session.label:
+            return
+        self.session.set_label(key)
+        self.label_set_t = time.monotonic()
+        text = dict(SAMPLE_LABELS).get(key, key)
+        self._log(f"● sample label: {text}", "#37474f")
+        self._update_label_info()
+
+    def _update_label_info(self) -> None:
+        if self.label_set_t is None:
+            self.label_info.setText("no sample label yet: pick what is in the box")
+            return
+        mins = int((time.monotonic() - self.label_set_t) // 60)
+        self.label_info.setText(f"set {mins} min ago · wait a few minutes with the lid closed after "
+                                "changing the sample")
+
+    def _on_note(self) -> None:
+        text = self.note_edit.text().strip()
+        if text:
+            self.session.write("NOTE", text)
+            self._log(f"● note: {text}", "#37474f")
+            self.note_edit.clear()
+
     def _build_log_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
@@ -292,9 +359,15 @@ class MainWindow(QMainWindow):
 
         row = QHBoxLayout()
         self.show_json_check = QCheckBox("Show all JSON")
-        self.show_json_check.setToolTip("Also log every reading and state message")
+        self.show_json_check.setToolTip("Also log every reading and state message here "
+                                        "(the log file always has everything)")
         row.addWidget(self.show_json_check)
-        row.addStretch(1)
+        self.log_file_label = QLabel()
+        row.addWidget(self.log_file_label, 1)
+        self.open_logs_btn = QPushButton("Open log folder")
+        self.open_logs_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.session.folder))))
+        row.addWidget(self.open_logs_btn)
         row.addWidget(QLabel("send:"))
         self.send_edit = QLineEdit()
         self.send_edit.setPlaceholderText("command, e.g. pb60")
@@ -366,6 +439,10 @@ class MainWindow(QMainWindow):
             link = SerialLink(port)
 
         self.link = link
+        # The session log gets every line first, exactly as received.
+        link.message.connect(lambda _msg, raw: self.session.write("RX", raw))
+        link.text_line.connect(lambda line: self.session.write("RX", line))
+        link.warning.connect(lambda w: self.session.write("WARN", w))
         link.opened.connect(self._on_opened)
         link.closed.connect(self._on_closed)
         link.text_line.connect(self._on_text_line)
@@ -395,6 +472,7 @@ class MainWindow(QMainWindow):
         self._show_banner(None, stale=False)
 
     def _on_opened(self, desc: str) -> None:
+        self.session.write("INFO", f"connected to {desc}")
         self._log(f"● opened {desc}, waiting for hello", "#2e7d32")
         link = self.link
         QTimer.singleShot(int(HELLO_TIMEOUT_S * 1000), lambda: self._hello_fallback(link))
@@ -410,6 +488,7 @@ class MainWindow(QMainWindow):
         self._update_enabled()
 
     def _on_closed(self, reason: str) -> None:
+        self.session.write("INFO", f"connection closed: {reason}")
         self._log(f"● {reason}", "#c62828")
         self.ready = False
         self._update_enabled()
@@ -494,7 +573,9 @@ class MainWindow(QMainWindow):
                     f"run {msg.get('run', '?')}/{msg.get('runs', '?')}")
             self._on_cal_progress(msg)
         else:
-            step = f"attempt {msg.get('attempt', '?')}/{msg.get('max_attempts', '?')}"
+            p = msg.get("pass")
+            step = (f"run {msg.get('run', '?')}/{msg.get('runs', '?')}, "
+                    + ("first test" if p == 0 else f"sweep pass {p}"))
         if kind != "cal" or self.show_json_check.isChecked():  # 550 lines per calibration
             self._log(f"← test #{msg.get('seq', '?')} ({kind}, {step}) done", "#1565c0")
         has_net = "net_blue" in msg
@@ -534,7 +615,9 @@ class MainWindow(QMainWindow):
         self.last_detect = msg
         self.last_detect_t = time.monotonic()
         self._show_banner(msg, stale=False)
-        self._log(f"← detect: {msg.get('state', '?')} · {msg.get('label', '')} · {self._why_text(msg)}", "#ad1457")
+        votes = self._votes_text(msg)
+        self._log(f"← detect: {msg.get('state', '?')} · {msg.get('label', '')} · {self._why_text(msg)}"
+                  + (f" · votes {votes}" if votes else ""), "#ad1457")
 
     def _on_cal(self, msg: dict) -> None:
         self.last_cal = msg
@@ -551,8 +634,10 @@ class MainWindow(QMainWindow):
         if src == "run":
             self.cal_bar.setVisible(False)
             self._show_cal_result(ok, label)
-        elif ok and not self.cal_table_asked and not self.cal_view.has_points():
-            self._request_cal_table()  # fill the Calibration tab with the stored values
+        elif ok and not self.cal_table_asked:
+            # Once per connection: fills the Calibration tab and puts the whole table in the
+            # session log at the start of every connection.
+            self._request_cal_table()
 
     def _request_cal_table(self) -> None:
         self.cal_table_asked = True
@@ -666,6 +751,7 @@ class MainWindow(QMainWindow):
             stale = bool(s.get("auto")) and now - (self.last_detect_t or now) > 2 * auto_ms / 1000.0
             self._show_banner(self.last_detect, stale)
         self._update_status()
+        self._update_label_info()
 
     def _update_status(self) -> None:
         is_open = self.link is not None and self.link.is_open()
@@ -699,6 +785,13 @@ class MainWindow(QMainWindow):
         # Shown as sent: strings plain, everything else in JSON form (true / false, numbers).
         return " · ".join(f"{k} {v if isinstance(v, str) else json.dumps(v)}" for k, v in why.items())
 
+    @staticmethod
+    def _votes_text(msg: dict) -> str:
+        votes = msg.get("votes")
+        if not isinstance(votes, dict):
+            return ""
+        return ", ".join(f"{k} {votes[k]}" for k in VOTE_NAMES if votes.get(k))
+
     def _show_banner(self, msg: dict | None, stale: bool) -> None:
         if msg is None:
             bg, fg = DETECT_COLORS["no_data"]
@@ -707,7 +800,12 @@ class MainWindow(QMainWindow):
             state = msg.get("state", "no_data")
             bg, fg = DETECT_COLORS.get(state, DETECT_COLORS["no_data"])
             title = str(msg.get("label", state)).upper()
-            detail = f"test #{msg.get('test_seq', '?')} · {self._why_text(msg)}"
+            why = msg.get("why") if isinstance(msg.get("why"), dict) else {}
+            if state == "confirm":
+                title += f" ({why.get('run', '?')}/{why.get('runs', '?')})"
+            votes = self._votes_text(msg)
+            detail = (f"test #{msg.get('test_seq', '?')} · {self._why_text(msg)}"
+                      + (f" · votes: {votes}" if votes else ""))
             if stale:
                 bg, fg = STALE_COLORS
                 title += " (STALE)"
@@ -721,6 +819,7 @@ class MainWindow(QMainWindow):
         if self.link is None or not self.link.is_open():
             return
         self.link.send(cmd)
+        self.session.write("TX", cmd)
         self._log(f"→ {cmd}", "#0277bd")
         # Undo the local click effect: buttons show the firmware's state, not our guess.
         if not self._updating:
@@ -760,7 +859,16 @@ class MainWindow(QMainWindow):
             f"<span style='color:#9e9e9e'>{stamp}</span>&nbsp;&nbsp;"
             f"<span style='{style}white-space:pre'>{html.escape(text)}</span>")
 
+    def _update_log_label(self) -> None:
+        if self.session.ok:
+            self.log_file_label.setText(f"log file: {self.session.path.name}")
+            self.log_file_label.setToolTip(str(self.session.path))
+        else:
+            self.log_file_label.setText("<b style='color:#c62828'>no log file</b>")
+            self.log_file_label.setToolTip(str(self.session.error))
+
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.link is not None and self.link.is_open():
             self.link.close()
+        self.session.close()
         super().closeEvent(event)

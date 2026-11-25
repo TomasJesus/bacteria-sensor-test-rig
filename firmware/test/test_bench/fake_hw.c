@@ -8,6 +8,7 @@ fake_hw_t fake;
 static bool reading;
 static int polls;
 static int starts;                          /* readings started: 16 per test sequence */
+static int since_led;                       /* readings finished since the last LED write */
 static uint8_t store[BS_HW_STORE_MAX];      /* fake flash: survives boot(), not fake_hw_reset() */
 
 void fake_hw_reset(void)
@@ -20,6 +21,7 @@ void fake_hw_reset(void)
     reading = false;
     polls = 0;
     starts = 0;
+    since_led = 0;
     memset(store, 0xFF, sizeof(store)); /* erased flash reads as 0xFF */
 }
 
@@ -28,6 +30,7 @@ void bs_hw_led_write(bs_led_t led, uint8_t duty_pct)
     fake.led = led;
     fake.duty = duty_pct;
     fake.led_writes++;
+    since_led = 0;
 }
 
 bool bs_hw_sensor_init(uint8_t atime, uint16_t astep, uint8_t gain_index)
@@ -80,12 +83,13 @@ int bs_hw_sensor_poll(uint16_t ch[BS_NUM_CH])
     if (fake.led == BS_LED_BLUE) {
         ch[BS_CH_F3] = lit(5000);                  /* excitation leakage */
         ch[BS_CH_F8] = lit(1000 + fake.blue_f8);   /* reflection + chlorophyll */
-        ch[BS_CH_F8] = (uint16_t)(ch[BS_CH_F8] + j);
+        ch[BS_CH_F8] = (uint16_t)(ch[BS_CH_F8] + j + fake.ramp * since_led);
     } else if (fake.led == BS_LED_AMBER) {
         ch[BS_CH_F6] = lit(5000);
         ch[BS_CH_F7] = lit(1000 + fake.amber_f7);
         ch[BS_CH_F7] = (uint16_t)(ch[BS_CH_F7] + j);
     }
+    since_led++;
     return 1;
 }
 

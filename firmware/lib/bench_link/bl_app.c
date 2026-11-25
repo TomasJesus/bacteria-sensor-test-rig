@@ -229,8 +229,9 @@ static void send_test(const bs_measurement_t *m)
                                        * 100UL / ((uint32_t)m->steps * m->attempts_max)));
     } else {
         bl_json_str(&j, "kind", "sample");
-        bl_json_int(&j, "attempt", m->attempt);
-        bl_json_int(&j, "max_attempts", m->attempts_max);
+        bl_json_int(&j, "run", m->attempt);
+        bl_json_int(&j, "runs", m->attempts_max);
+        bl_json_int(&j, "pass", m->pass);
     }
     bl_json_str(&j, "gain", bs_gain_name(m->gain_index));
     bl_json_int(&j, "fs", m->fs);
@@ -250,12 +251,17 @@ static void send_test(const bs_measurement_t *m)
         bl_json_i32_array(&j, "net_blue",  m->net_blue,  BS_NUM_CH);
         bl_json_i32_array(&j, "net_amber", m->net_amber, BS_NUM_CH);
     }
+    if (m->kind == BS_SEQ_SAMPLE) {
+        bl_json_i32_array(&j, "rise_blue",  m->rise_blue,  BS_NUM_CH);
+        bl_json_i32_array(&j, "rise_amber", m->rise_amber, BS_NUM_CH);
+    }
     send_json();
 }
 
-static void send_detect(const bs_detection_t *d)
+static void send_detect(const bs_detection_t *d, const bs_measurement_t *m)
 {
     const bs_detect_cfg_t *cfg = &bs_get_config()->detect;
+    int v;
 
     bl_json_begin(&j, "detect");
     bl_json_int(&j, "test_seq", (long)a.test_seq);
@@ -271,9 +277,23 @@ static void send_detect(const bs_detection_t *d)
     }
     bl_json_int(&j, "ratio_min_pct", (long)cfg->ratio_min_pct);
     bl_json_bool(&j, "cal", d->used_cal);
-    bl_json_int(&j, "attempt", d->attempt);
+    bl_json_int(&j, "run", m->attempt);
+    bl_json_int(&j, "runs", m->attempts_max);
+    bl_json_int(&j, "pass", m->pass);
+    bl_json_str(&j, "gain", bs_gain_name(m->gain_index));
+    bl_json_int(&j, "duty_blue", m->duty_blue);
+    bl_json_int(&j, "duty_amber", m->duty_amber);
+    bl_json_str(&j, "run_state", bs_det_state_name(d->run_state));
+    if (d->run_reason != BS_REASON_NONE) {
+        bl_json_str(&j, "run_reason", bs_det_reason_name(d->run_reason));
+    }
     if (d->reason != BS_REASON_NONE) {
         bl_json_str(&j, "reason", bs_det_reason_name(d->reason));
+    }
+    bl_json_obj_end(&j);
+    bl_json_obj_begin(&j, "votes");
+    for (v = 0; v < BS_NUM_VOTES; v++) {
+        bl_json_int(&j, bs_vote_name((bs_vote_t)v), d->votes[v]);
     }
     bl_json_obj_end(&j);
     send_json();
@@ -373,7 +393,7 @@ static void print_help(void)
     text("Bacteria sensor bench firmware %s (protocol %d, see docs/PROTOCOL.md)", BL_FW_VER, BL_PROTO);
     text("LEDs:   b blue, a amber, o off, c cycle, + / - duty of lit bank, pb<0-100> / pa<0-100>");
     text("Sensor: r read once, m stream on/off, g / G gain down / up, s I2C scan");
-    text("Test:   t test (retests amber-only results), T auto test on/off, x abort");
+    text("Test:   t test (confirms a signal at other settings), T auto test on/off, x abort");
     text("Cal:    z calibrate every gain and duty (clean water in the box, ~17 min), Z clear,");
     text("        k send the stored calibration table");
     text("Other:  ? help, v hello");
@@ -624,7 +644,7 @@ void bl_app_update(uint32_t now_ms)
         a.test_seq++;
         send_test(&meas);
         if (meas.kind == BS_SEQ_SAMPLE) {
-            send_detect(&d);
+            send_detect(&d, &meas);
         }
     }
 

@@ -37,6 +37,12 @@ enum {
 #define BS_CAL_DUTY_PCT   10   /* duty of step i is (i + 1) * BS_CAL_DUTY_PCT */
 #define BS_CAL_STEPS      (BS_NUM_GAINS * BS_CAL_DUTY_STEPS)
 
+/* ---- Confirmation sweep after a first test that saw something ---- */
+#define BS_CONFIRM_DUTIES   2   /* LED duties of the sweep (both LEDs at the same duty) */
+#define BS_CONFIRM_MAX_GAIN 4   /* most gains per duty */
+#define BS_CONFIRM_MAX_PASS 4   /* most passes over the sweep */
+#define BS_CONFIRM_MAX_RUNS (BS_CONFIRM_DUTIES * BS_CONFIRM_MAX_GAIN * BS_CONFIRM_MAX_PASS)
+
 /* ---- LEDs: never both on ---- */
 typedef enum {
     BS_LED_OFF = 0,
@@ -54,7 +60,7 @@ typedef enum {
 } bs_phase_t;
 
 typedef enum {
-    BS_SEQ_SAMPLE = 0, /* normal measurement, gives a detection result (retested if needed) */
+    BS_SEQ_SAMPLE = 0, /* normal measurement, gives a detection result (confirmed if needed) */
     BS_SEQ_CAL         /* calibration in clean water: several sequences, then a bs_cal_result_t */
 } bs_seq_kind_t;
 
@@ -83,8 +89,11 @@ typedef struct {
 /* ---- Result of one test sequence ---- */
 typedef struct {
     bs_seq_kind_t kind;
-    uint8_t  attempt;         /* SAMPLE: 1, 2, ... (retests); CAL: run number 1..runs */
-    uint8_t  attempts_max;    /* SAMPLE: most attempts; CAL: runs per step */
+    uint8_t  attempt;         /* run number: SAMPLE 1 = first test, 2.. = confirmation sweep;
+                                 CAL 1..runs of this grid step */
+    uint8_t  attempts_max;    /* SAMPLE: runs planned so far (grows when a sweep starts);
+                                 CAL: runs per step */
+    uint8_t  pass;            /* SAMPLE: 0 = first test at the user's settings, 1.. = sweep pass */
     uint8_t  step;            /* CAL only: grid step 1..steps */
     uint8_t  steps;
     uint8_t  gain_index;
@@ -100,6 +109,11 @@ typedef struct {
     bool     has_net;                /* net_* valid (calibration matches, kind SAMPLE) */
     int32_t  net_blue[BS_NUM_CH];    /* diff_blue - calibration mean diff_blue */
     int32_t  net_amber[BS_NUM_CH];
+    /* Last minus first sample of the lit phase, per channel. Reflection and scatter stay flat;
+       live photosynthetic cells change their fluorescence in the first second of light
+       (fluorescence induction), so a rise in F8 that F3 does not show points to live cells. */
+    int32_t  rise_blue[BS_NUM_CH];
+    int32_t  rise_amber[BS_NUM_CH];
     uint32_t ms;
 } bs_measurement_t;
 
@@ -164,17 +178,31 @@ typedef enum {
     BS_DET_ALGAE,
     BS_DET_CYANO,
     BS_DET_UNCERTAIN,
-    BS_DET_RETEST       /* amber-only signal: not final, the module repeats the sequence */
+    BS_DET_CONFIRM      /* not final: something was seen, the confirmation sweep is running */
 } bs_det_state_t;
 
 typedef enum {
     BS_REASON_NONE = 0,
     BS_REASON_SATURATED,       /* a channel saturated: numbers can't be trusted */
     BS_REASON_NEAR_THRESHOLD,  /* a value is within the margin of a threshold */
-    BS_REASON_AMBER_ONLY,      /* signal under amber but not blue: likely reflection */
+    BS_REASON_AMBER_ONLY,      /* signal under amber but not blue: reflection, scatter or
+                                  weakly fluorescing cyanobacteria (docs/PLAN.md section 4) */
     BS_REASON_NOT_CALIBRATED,  /* no clean-water calibration stored */
-    BS_REASON_NO_CAL_POINT     /* calibration has no usable point for this gain / duty */
+    BS_REASON_NO_CAL_POINT,    /* calibration has no usable point for this gain / duty */
+    BS_REASON_INCONSISTENT,    /* confirmation runs disagree */
+    BS_REASON_FEW_VALID        /* too few confirmation runs gave a usable answer */
 } bs_det_reason_t;
+
+/* What one run of a test said, for the confirmation vote. */
+typedef enum {
+    BS_VOTE_CLEAR = 0,
+    BS_VOTE_ALGAE,
+    BS_VOTE_CYANO,
+    BS_VOTE_AMBER_ONLY,
+    BS_VOTE_NEAR,       /* too close to a threshold */
+    BS_VOTE_INVALID,    /* saturated, no calibration point: no answer from this run */
+    BS_NUM_VOTES
+} bs_vote_t;
 
 typedef struct {
     /* Thresholds come from the calibration: max(min_signal, k_sigma * sd, drift_pct * blank). */
@@ -183,7 +211,13 @@ typedef struct {
     int32_t drift_pct;     /* threshold as percent of the clean-water level (LED drift) */
     int32_t ratio_min_pct; /* minimum pc / chl in percent for "cyano" */
     int32_t margin_pct;    /* +/- band around each threshold that gives "uncertain" */
-    uint8_t max_attempts;  /* sample sequences per test when the result is amber-only */
+    /* Confirmation sweep: when the first test is not "clear", the test is repeated at other
+       settings: for each duty, the most sensitive gains with usable calibration points. */
+    uint8_t confirm_passes;                      /* 0 = no sweep */
+    uint8_t confirm_gains;                       /* gains per duty */
+    uint8_t confirm_duty[BS_CONFIRM_DUTIES];     /* percent */
+    int32_t confirm_valid_pct;  /* at least this share of runs must give an answer ... */
+    int32_t confirm_agree_pct;  /* ... and this share of those must agree */
 } bs_detect_cfg_t;
 
 typedef struct {
@@ -195,15 +229,18 @@ typedef struct {
 } bs_cal_cfg_t;
 
 typedef struct {
-    bs_det_state_t  state;
+    bs_det_state_t  state;      /* reported result: CONFIRM while the sweep runs, then final */
     bs_det_reason_t reason;
+    bs_det_state_t  run_state;  /* what this run alone said */
+    bs_det_reason_t run_reason;
     int32_t chl;        /* chlorophyll signal used */
     int32_t pc;         /* phycocyanin signal used */
     int32_t ratio_pct;  /* pc * 100 / chl, capped */
     int32_t chl_min;    /* thresholds used (0 if not calibrated) */
     int32_t pc_min;
     bool    used_cal;   /* signals came from net_* (calibration subtracted) */
-    uint8_t attempt;    /* which attempt of this test (1 = first) */
+    uint8_t attempt;    /* which run of this test (1 = first) */
+    uint8_t votes[BS_NUM_VOTES]; /* runs of this test so far, by what they said */
 } bs_detection_t;
 
 /* ---- Module configuration ---- */

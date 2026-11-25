@@ -223,6 +223,18 @@ bool bs_cal_matches(const bs_cal_t *cal, uint8_t gain_index, uint8_t duty_blue,
         && bs_cal_lookup(cal, BS_LED_AMBER, gain_index, duty_amber, fs, mean, sd);
 }
 
+uint8_t bs_cal_best_gains(const bs_cal_t *cal, uint8_t duty, uint8_t max, uint8_t out[])
+{
+    uint8_t n = 0;
+    int g;
+    for (g = BS_NUM_GAINS - 1; g >= 0 && n < max; g--) {
+        if (bs_cal_matches(cal, (uint8_t)g, duty, duty, cal->fs)) {
+            out[n++] = (uint8_t)g;
+        }
+    }
+    return n;
+}
+
 int32_t bs_cal_threshold(int32_t mean, int32_t sd, const bs_detect_cfg_t *d)
 {
     int32_t t = d->min_signal;

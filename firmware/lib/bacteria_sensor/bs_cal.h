@@ -63,6 +63,10 @@ bool bs_cal_lookup(const bs_cal_t *cal, bs_led_t led, uint8_t gain_index, uint8_
 bool bs_cal_matches(const bs_cal_t *cal, uint8_t gain_index, uint8_t duty_blue,
                     uint8_t duty_amber, uint16_t fs);
 
+/* The most sensitive gains (highest first, at most max) where both LEDs have a usable lookup
+   at this duty. Used to plan the confirmation sweep. Returns how many were written to out. */
+uint8_t bs_cal_best_gains(const bs_cal_t *cal, uint8_t duty, uint8_t max, uint8_t out[]);
+
 /* Detection threshold for a signal with this clean-water mean and noise:
    max(min_signal, k_sigma * sd, drift_pct % of |mean|). */
 int32_t bs_cal_threshold(int32_t mean, int32_t sd, const bs_detect_cfg_t *d);

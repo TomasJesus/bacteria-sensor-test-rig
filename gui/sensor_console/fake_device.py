@@ -1,7 +1,7 @@
 """Simulated firmware for `python -m sensor_console --fake`.
 
 Behaves like the bench firmware described in docs/PROTOCOL.md (commands, busy rules, state,
-errors, calibration grid, retests) so the GUI can be built and tested without hardware.
+errors, calibration grid, confirmation sweep) so the GUI can be built and tested without hardware.
 The readings are made-up numbers, and the detection and calibration results are CANNED or
 random: this is not a second implementation of the firmware's detection rule or checks.
 The calibration runs on a faster clock than the real one (seconds, not minutes).
@@ -17,9 +17,11 @@ import time
 from PySide6.QtCore import QTimer
 
 from .link import DeviceLink
-from .protocol import ALLOWED_WHILE_BUSY, CAL_DUTIES, CAL_GAINS, NUM_CH, PHASES, PROTO_VERSION, Cmd
+from .protocol import (
+    ALLOWED_WHILE_BUSY, CAL_DUTIES, CAL_GAINS, NUM_CH, PHASES, PROTO_VERSION, VOTE_NAMES, Cmd,
+)
 
-FW_VER = "0.4.0-fake"
+FW_VER = "0.5.0-fake"
 GAINS = CAL_GAINS
 GAIN_FACTOR = (0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
 LETTERS = frozenset("baoc+-rmgGstTxzZk?v")
@@ -30,7 +32,8 @@ FS = min((ATIME + 1) * (ASTEP + 1), 65535)  # 18000
 READ_MS, SETTLE_MS, SAMPLES_PER_PHASE = 110, 20, 4
 CAL_PHASE_MS = 15  # fake calibration phase time (the real one is ~460 ms)
 STREAM_MS, AUTO_MS, CYCLE_MS = 200, 5000, 2000
-MAX_ATTEMPTS, CAL_RUNS = 3, 2  # the real firmware uses 5 runs per calibration step
+CAL_RUNS = 2  # the real firmware uses 5 runs per calibration step
+SWEEP_DUTIES, SWEEP_GAINS, SWEEP_PASSES = (50, 100), 3, 2  # same plan as the firmware
 PHASE_LED = ("off", "blue", "off", "amber")
 F3, F6, F7, F8, CLEAR_CH = 2, 5, 6, 7, 8
 
@@ -39,19 +42,30 @@ DARK = (15, 14, 13, 16, 17, 19, 20, 21, 75, 11)
 BLUE_LIGHT = (100, 1125, 1750, 310, 75, 38, 30, 30, 2500, 20)
 AMBER_LIGHT = (12, 10, 15, 50, 310, 1900, 310, 75, 2250, 25)
 
-# Canned results: (state, label, reason or None).
-RETEST = ("retest", "Amber signal only (likely reflection), testing again", None)
-CLEAR = ("clear", "No algae signal", None)
+# Canned results. A run: (run_state, run_reason or None, vote). Final: (state, label, reason).
+R_CLEAR = ("clear", None, "clear")
+R_ALGAE = ("algae", None, "algae")
+R_CYANO = ("cyano", None, "cyano")
+R_AMBER = ("uncertain", "amber_only", "amber_only")
+R_NEAR = ("uncertain", "near_threshold", "near")
+CONFIRM_LABEL = "Signal seen, confirming at other settings"
+LABELS = {"clear": "No algae signal", "algae": "Algae, not clearly cyanobacteria",
+          "cyano": "Cyanobacteria likely",
+          "amber_only": "Uncertain: amber signal only (no chlorophyll under blue)",
+          "near_threshold": "Uncertain: too close to a threshold",
+          "inconsistent": "Uncertain: results differ between settings",
+          "saturated": "Uncertain: sensor saturated", "not_calibrated": "Uncertain: not calibrated",
+          "no_cal_point": "Uncertain: no usable calibration for this gain / duty",
+          "few_valid": "Uncertain: too few settings gave an answer"}
 
-# Fake samples: (name, extra F8 under blue, extra F7 under amber, canned result per attempt).
-# The last entry of the list is the final answer; every earlier one is a retest.
+# Fake samples: (name, extra F8 under blue, extra F7 under amber, canned run results (cycled),
+# canned final answer (state, reason or None)). Only the first run decides whether a sweep runs.
 SAMPLES = (
-    ("clean water", 0, 0, [CLEAR]),
-    ("chlorella", 120, 10, [("algae", "Algae, not clearly cyanobacteria", None)]),
-    ("spirulina", 100, 90, [("cyano", "Cyanobacteria likely", None)]),
-    ("amber reflection", 0, 80,
-     [RETEST, RETEST, ("uncertain", "Uncertain: amber signal only, every attempt", "amber_only")]),
-    ("reflection once", 0, 80, [RETEST, CLEAR]),
+    ("clean water", 0, 0, [R_CLEAR], ("clear", None)),
+    ("chlorella", 120, 10, [R_ALGAE], ("algae", None)),
+    ("spirulina", 100, 90, [R_CYANO, R_CYANO, R_CYANO, R_ALGAE], ("cyano", None)),
+    ("amber only", 0, 80, [R_AMBER], ("uncertain", "amber_only")),
+    ("mixed", 30, 60, [R_AMBER, R_NEAR, R_CYANO, R_CLEAR], ("uncertain", "inconsistent")),
 )
 
 # Imitates the firmware's flash: the calibration survives disconnect / reconnect.
@@ -183,7 +197,7 @@ class FakeDevice(DeviceLink):
     def _values(self, led: str, duty: int | None = None) -> tuple[list[int], list[int]]:
         """Made-up channel counts for one reading with this LED on."""
         g = GAIN_FACTOR[self.gain] / 64.0
-        _, extra_f8, extra_f7, _ = self.sample
+        extra_f8, extra_f7 = self.sample[1], self.sample[2]
         if duty is None:
             duty = self.duty.get(led, 0)
         k = duty / 100.0
@@ -307,8 +321,8 @@ class FakeDevice(DeviceLink):
                 self.cycle = False
                 self.auto_t = now - AUTO_MS
         elif c == Cmd.ABORT:
-            if self._calibrating():
-                self.gain = self.user_gain  # the old calibration stays in _flash
+            if self.seq is not None:
+                self.gain = self.user_gain  # calibration / sweep: back to the user's gain
             self.seq = None
             self.auto = False
             self.single_due = None
@@ -321,7 +335,7 @@ class FakeDevice(DeviceLink):
             for text in ("", f"Bacteria sensor bench firmware {FW_VER} (FAKE DEVICE)",
                          "LEDs:   b blue, a amber, o off, c cycle, + / - duty, pb<0-100> / pa<0-100>",
                          "Sensor: r read once, m stream on/off, g / G gain down / up, s I2C scan",
-                         "Test:   t test (retests amber-only results), T auto test on/off, x abort",
+                         "Test:   t test (confirms a signal at other settings), T auto test on/off, x abort",
                          "Cal:    z calibrate every gain and duty (fake: ~15 s), Z clear,",
                          "        k send the stored calibration table",
                          "Other:  ? help, v hello"):
@@ -347,9 +361,24 @@ class FakeDevice(DeviceLink):
         self._stop_other_modes()
         self.sample = random.choice(SAMPLES)
         self._line(f"[fake] sample in the box: {self.sample[0]}")
-        self.seq = {"kind": "sample", "step": 1, "duty_b": self.duty["blue"],
+        self.user_gain = self.gain
+        self.seq = {"kind": "sample", "run": 1, "runs": 1, "pass": 0, "plan": [],
+                    "votes": dict.fromkeys(VOTE_NAMES, 0), "duty_b": self.duty["blue"],
                     "duty_a": self.duty["amber"], "phase_ms": SETTLE_MS + SAMPLES_PER_PHASE * READ_MS}
         self._next_sequence(now)
+
+    def _sweep_plan(self) -> list[tuple[int, int, int]]:
+        """Like the firmware: per duty the most sensitive gains with usable points, 2 passes,
+        the second reversed. Returns (gain index, duty, pass) per run."""
+        one = []
+        for duty in SWEEP_DUTIES:
+            gains = [g for g in reversed(range(len(GAINS)))
+                     if self._point_ok("blue", g, duty) and self._point_ok("amber", g, duty)]
+            one += [(g, duty) for g in gains[:SWEEP_GAINS]]
+        plan = []
+        for p in range(SWEEP_PASSES):
+            plan += [(g, d, p + 1) for g, d in (one if p % 2 == 0 else list(reversed(one)))]
+        return plan
 
     def _start_calibration(self, now: int) -> None:
         self._stop_other_modes()
@@ -390,11 +419,16 @@ class FakeDevice(DeviceLink):
             msg.update({"step": step, "steps": steps, "run": seq["run"], "runs": CAL_RUNS,
                         "pct": ((step - 1) * CAL_RUNS + seq["run"]) * 100 // (steps * CAL_RUNS)})
         else:
-            msg.update({"attempt": seq["step"], "max_attempts": MAX_ATTEMPTS})
+            msg.update({"run": seq["run"], "runs": seq["runs"], "pass": seq["pass"]})
         msg.update({"gain": GAINS[self.gain], "fs": FS,
                     "duty": {"blue": seq["duty_b"], "amber": seq["duty_a"]},
                     "n": SAMPLES_PER_PHASE, "sat": any(seq["sat"]), "dark1": dark1, "blue": blue,
                     "dark2": dark2, "amber": amber, "diff_blue": diff_b, "diff_amber": diff_a})
+        if seq["kind"] == "sample":  # made-up: live cells' F8 creeps up while blue is on
+            extra_f8 = self.sample[1]
+            msg["rise_blue"] = [random.randint(-3, 3) if i != F8 else int(extra_f8 * random.uniform(0, 0.2))
+                                for i in range(NUM_CH)]
+            msg["rise_amber"] = [random.randint(-3, 3) for _ in range(NUM_CH)]
         return msg, diff_b, diff_a
 
     def _finish_sequence(self, now: int) -> None:
@@ -405,43 +439,69 @@ class FakeDevice(DeviceLink):
 
     def _finish_sample(self, now: int) -> None:
         seq = self.seq
+        db, da = seq["duty_b"], seq["duty_a"]
+        cal_ok = (_flash["summary"] is not None and self._point_ok("blue", self.gain, db)
+                  and self._point_ok("amber", self.gain, da))
+        name, extra_f8, extra_f7, results, final = self.sample
+
+        # Canned decision for the fake sample (not the firmware rule).
+        run_state, run_reason, vote = results[(seq["run"] - 1) % len(results)]
+        if any(seq["sat"]):
+            run_state, run_reason, vote = "uncertain", "saturated", "invalid"
+        elif _flash["summary"] is None:
+            run_state, run_reason, vote = "uncertain", "not_calibrated", "invalid"
+        elif not cal_ok:
+            run_state, run_reason, vote = "uncertain", "no_cal_point", "invalid"
+        seq["votes"][vote] += 1
+
+        # First test not clear and a calibration stored: plan the sweep (like the firmware).
+        if seq["run"] == 1 and run_state != "clear" and run_reason != "not_calibrated":
+            seq["plan"] = self._sweep_plan()
+            seq["runs"] = 1 + len(seq["plan"])
+
         msg, diff_b, diff_a = self._test_msg(now)
-        cal_ok = self._cal_match()
         if cal_ok:  # canned blank: the stored point's (or lower neighbour's) blank
             pts = _flash["points"]
-            pb = pts[("blue", self.gain, self.duty["blue"] // 10 - 1)]["blank"]
-            pa = pts[("amber", self.gain, self.duty["amber"] // 10 - 1)]["blank"]
+            pb = pts[("blue", self.gain, db // 10 - 1)]["blank"]
+            pa = pts[("amber", self.gain, da // 10 - 1)]["blank"]
             msg["net_blue"] = [d - b for d, b in zip(diff_b, pb)]
             msg["net_amber"] = [d - b for d, b in zip(diff_a, pa)]
         self._json(msg)
+        last = seq["run"] >= seq["runs"]
+        if not last:
+            state, reason, label = "confirm", None, CONFIRM_LABEL
+        elif seq["runs"] == 1:
+            state, reason = run_state, run_reason
+            label = LABELS[run_reason or run_state]
+        else:
+            state, reason = final
+            label = LABELS[reason or state]
 
-        # Canned decision for the fake sample (not the firmware rule).
-        name, extra_f8, extra_f7, results = self.sample
-        state, label, reason = results[min(seq["step"], len(results)) - 1]
-        if any(seq["sat"]):
-            state, label, reason = "uncertain", "Uncertain: sensor saturated", "saturated"
-        elif _flash["summary"] is None:
-            state, label, reason = "uncertain", "Uncertain: not calibrated", "not_calibrated"
-        elif not cal_ok:
-            state, label, reason = ("uncertain", "Uncertain: no usable calibration for this gain / duty",
-                                    "no_cal_point")
         g = GAIN_FACTOR[self.gain] / 64.0
-        chl = int(extra_f8 * self.duty["blue"] / 100 * g * random.uniform(0.9, 1.1))
-        pc = int(extra_f7 * self.duty["amber"] / 100 * g * random.uniform(0.9, 1.1))
+        chl = int(extra_f8 * db / 100 * g * random.uniform(0.9, 1.1))
+        pc = int(extra_f7 * da / 100 * g * random.uniform(0.9, 1.1))
         why = {"chl": chl, "pc": pc, "ratio_pct": (pc * 100 // chl) if chl > 0 else (9999 if pc > 0 else 0)}
         if cal_ok:
             why.update({"chl_min": random.randint(30, 60), "pc_min": random.randint(30, 80)})
-        why.update({"ratio_min_pct": 40, "cal": cal_ok, "attempt": seq["step"], "fake_sample": name})
+        why.update({"ratio_min_pct": 40, "cal": cal_ok, "run": seq["run"], "runs": seq["runs"],
+                    "pass": seq["pass"], "gain": GAINS[self.gain], "duty_blue": db, "duty_amber": da,
+                    "run_state": run_state})
+        if run_reason:
+            why["run_reason"] = run_reason
         if reason:
             why["reason"] = reason
-        self._json({"t": "detect", "test_seq": self.test_seq, "state": state,
-                    "label": label, "why": why})
+        why["fake_sample"] = name
+        self._json({"t": "detect", "test_seq": self.test_seq, "state": state, "label": label,
+                    "why": why, "votes": dict(seq["votes"])})
 
-        if state == "retest" and seq["step"] < MAX_ATTEMPTS:
-            seq["step"] += 1
+        if not last:
+            gain, duty, p = seq["plan"][seq["run"] - 1]
+            self.gain = gain
+            seq.update({"run": seq["run"] + 1, "pass": p, "duty_b": duty, "duty_a": duty})
             self._next_sequence(now)
         else:
             self.seq = None
+            self.gain = self.user_gain
             self.led = "off"
 
     def _finish_cal_run(self, now: int) -> None:

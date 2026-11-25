@@ -316,6 +316,76 @@ static void test_summary(void)
     TEST_ASSERT_EQUAL_UINT8(1, r.usable_blue);
 }
 
+/* ------------------------------------------------------------------ confirmation */
+
+static bs_det_state_t verdict(int clear, int algae, int cyano, int amber, int near, int invalid,
+                              bs_det_reason_t *reason)
+{
+    uint8_t v[BS_NUM_VOTES] = {0};
+    bs_det_state_t st;
+    v[BS_VOTE_CLEAR] = (uint8_t)clear;
+    v[BS_VOTE_ALGAE] = (uint8_t)algae;
+    v[BS_VOTE_CYANO] = (uint8_t)cyano;
+    v[BS_VOTE_AMBER_ONLY] = (uint8_t)amber;
+    v[BS_VOTE_NEAR] = (uint8_t)near;
+    v[BS_VOTE_INVALID] = (uint8_t)invalid;
+    bs_confirm_verdict(v, &cfg, &st, reason);
+    return st;
+}
+
+static void test_verdict(void)
+{
+    bs_det_reason_t r;
+    TEST_ASSERT_EQUAL(BS_DET_CYANO, verdict(0, 2, 11, 0, 0, 0, &r));
+    TEST_ASSERT_EQUAL(BS_DET_ALGAE, verdict(1, 9, 0, 0, 0, 3, &r)); /* 9 of 10 answers */
+    TEST_ASSERT_EQUAL(BS_DET_CLEAR, verdict(12, 0, 0, 0, 0, 1, &r));
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(0, 0, 0, 10, 3, 0, &r));
+    TEST_ASSERT_EQUAL(BS_REASON_AMBER_ONLY, r);
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(0, 0, 6, 7, 0, 0, &r)); /* 7 of 13 < 67 % */
+    TEST_ASSERT_EQUAL(BS_REASON_INCONSISTENT, r);
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(0, 0, 4, 0, 0, 9, &r)); /* 4 of 13 answered */
+    TEST_ASSERT_EQUAL(BS_REASON_FEW_VALID, r);
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(1, 0, 1, 0, 9, 0, &r));
+    TEST_ASSERT_EQUAL(BS_REASON_NEAR_THRESHOLD, r);
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(0, 0, 0, 0, 0, 0, &r));
+    TEST_ASSERT_EQUAL(BS_REASON_FEW_VALID, r);
+}
+
+static void test_votes_and_confirm_trigger(void)
+{
+    bs_detection_t d;
+    decide(0, 0, &d);
+    TEST_ASSERT_EQUAL(BS_VOTE_CLEAR, bs_vote_of(&d));
+    TEST_ASSERT_FALSE(bs_needs_confirm(&d));
+    decide(0, 1000, &d);
+    TEST_ASSERT_EQUAL(BS_VOTE_AMBER_ONLY, bs_vote_of(&d));
+    TEST_ASSERT_TRUE(bs_needs_confirm(&d));
+    decide(1000, 900, &d);
+    TEST_ASSERT_EQUAL(BS_VOTE_CYANO, bs_vote_of(&d));
+    TEST_ASSERT_TRUE(bs_needs_confirm(&d));
+    decide(205, 0, &d); /* near the 200 threshold */
+    TEST_ASSERT_EQUAL(BS_VOTE_NEAR, bs_vote_of(&d));
+    cal.valid = false;
+    decide(1000, 900, &d);
+    TEST_ASSERT_EQUAL(BS_VOTE_INVALID, bs_vote_of(&d));
+    TEST_ASSERT_FALSE(bs_needs_confirm(&d)); /* nothing to sweep over */
+}
+
+static void test_best_gains(void)
+{
+    uint8_t g[4];
+    TEST_ASSERT_EQUAL_UINT8(3, bs_cal_best_gains(&cal, 50, 3, g));
+    TEST_ASSERT_EQUAL_UINT8(10, g[0]);
+    TEST_ASSERT_EQUAL_UINT8(8, g[2]);
+    cal.blue[10][4].status = BS_CALPT_SATURATED; /* 512x 50 %: blue saturated */
+    cal.amber[9][4].status = BS_CALPT_UNSTABLE;  /* 256x 50 %: amber unusable */
+    TEST_ASSERT_EQUAL_UINT8(3, bs_cal_best_gains(&cal, 50, 3, g));
+    TEST_ASSERT_EQUAL_UINT8(8, g[0]);
+    TEST_ASSERT_EQUAL_UINT8(6, g[2]);
+    all_points(BS_CALPT_WEAK);
+    TEST_ASSERT_EQUAL_UINT8(0, bs_cal_best_gains(&cal, 50, 3, g));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -337,5 +407,8 @@ int main(void)
     RUN_TEST(test_lookup_refuses);
     RUN_TEST(test_matches_needs_both_leds);
     RUN_TEST(test_summary);
+    RUN_TEST(test_verdict);
+    RUN_TEST(test_votes_and_confirm_trigger);
+    RUN_TEST(test_best_gains);
     return UNITY_END();
 }

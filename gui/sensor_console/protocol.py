@@ -5,9 +5,9 @@ If the protocol changes, update docs/PROTOCOL.md first, then this file.
 
 from dataclasses import dataclass
 
-PROTO_VERSION = 3
+PROTO_VERSION = 4
 BAUD = 115200
-MAX_LINE = 1024  # firmware -> PC line limit in bytes
+MAX_LINE = 1536  # firmware -> PC line limit in bytes
 
 HELLO_TIMEOUT_S = 3.0  # send "v" if no hello after this
 STREAM_STALE_S = 2.0   # bars marked stale if streaming and no reading for this long
@@ -54,7 +54,11 @@ T_CALPT = "calpt"
 T_ERROR = "error"
 
 # Columns of the "test" message, in the order the GUI shows them.
-TEST_COLUMNS = ("dark1", "blue", "dark2", "amber", "diff_blue", "diff_amber", "net_blue", "net_amber")
+TEST_COLUMNS = ("dark1", "blue", "dark2", "amber", "diff_blue", "diff_amber", "net_blue", "net_amber",
+                "rise_blue", "rise_amber")
+
+# Keys of the "votes" object of a "detect" message, in display order.
+VOTE_NAMES = ("clear", "algae", "cyano", "amber_only", "near", "invalid")
 
 # Columns of the calibration point details table (fields of a "calpt" message).
 CALPT_COLUMNS = ("blank", "sd")
@@ -121,6 +125,17 @@ DETECT_COLORS = {
     "algae": ("#00796b", "#ffffff"),
     "cyano": ("#ad1457", "#ffffff"),
     "uncertain": ("#ffb300", "#202020"),
-    "retest": ("#ef6c00", "#ffffff"),
+    "confirm": ("#ef6c00", "#ffffff"),
 }
+
+# What the user says is in the box (GUI only, written to the session log, never sent to the
+# firmware): (key used in the log, button text). Chlorella is a green alga: it has chlorophyll
+# but no phycocyanin, so it should not give an amber signal.
+SAMPLE_LABELS = (
+    ("clean", "Clean water"),
+    ("spirulina_low", "Spirulina (low)"),
+    ("spirulina_high", "Spirulina (high)"),
+    ("chlorella_low", "Chlorella (low)"),
+    ("chlorella_high", "Chlorella (high)"),
+)
 STALE_COLORS = ("#9e9e9e", "#202020")

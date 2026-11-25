@@ -1,8 +1,10 @@
 # Serial protocol: bacteria sensor firmware ↔ bench test console
 
-> **Status: protocol version 3.** Both sides implement it. Version 2 replaced the single-sequence
-> blank with a calibration and added the `retest` detection state. Version 3 made the calibration
-> cover every gain and duty step (`calpt` message, new `cal` summary, `k` command).
+> **Status: protocol version 4.** Both sides implement it. Version 2 replaced the single-sequence
+> blank with a calibration. Version 3 made the calibration cover every gain and duty step
+> (`calpt` message, new `cal` summary, `k` command). Version 4 replaced the amber-only retest
+> with a confirmation sweep at other settings (`confirm` state, `run`/`runs`/`pass`, `votes`),
+> added `rise_blue`/`rise_amber` to `test` and raised the line limit to 1536 bytes.
 > Rules for changes:
 > 1. Edit this file first, then update the firmware and the GUI.
 > 2. If an older GUI or firmware would misread the new version, increase `proto` in `hello`.
@@ -17,7 +19,7 @@ portable sensor module, and it does not go on the boat (see `docs/PLAN.md`, sect
 - Text only, ASCII. Receivers decode bytes leniently (invalid bytes become `?` or U+FFFD),
   because the ESP8266 prints boot noise at 74880 baud that arrives as garbage.
 - Every message is **one line**, ending with `\n`. A `\r` before `\n` is allowed and ignored.
-- Maximum line length: **1024 bytes** from the firmware, **32 bytes** for commands to the
+- Maximum line length: **1536 bytes** from the firmware, **32 bytes** for commands to the
   firmware. Longer lines may be dropped. The receiver logs a warning (GUI) or answers
   with `error` `line_too_long` (firmware).
 
@@ -56,7 +58,7 @@ The "typical role" column is background for people reading the data. The GUI doe
 ### 2.3 `hello`: sent at boot and on `v`
 
 ```json
-{"t":"hello","fw":"sensor-test","fw_ver":"0.4.0","proto":3,"board":"d1_mini"}
+{"t":"hello","fw":"sensor-test","fw_ver":"0.5.0","proto":4,"board":"d1_mini"}
 ```
 
 | Field | Meaning |
@@ -133,14 +135,16 @@ if the firmware takes several samples per phase).
 
 ### 2.6 `test`: result of one test sequence
 
-Sent once after every dark → blue → dark → amber sequence finishes: one per sample attempt
-(`t`, `T`) and one per calibration run (`z`). An aborted sequence sends no `test`.
+Sent once after every dark → blue → dark → amber sequence finishes: one per run of a sample
+test (`t`, `T`; the first test plus any confirmation sweep, section 2.7) and one per calibration
+run (`z`). An aborted sequence sends no `test`.
 
 ```json
-{"t":"test","seq":7,"ms":52011,"kind":"sample","attempt":1,"max_attempts":3,"gain":"64x",
+{"t":"test","seq":7,"ms":52011,"kind":"sample","run":1,"runs":13,"pass":0,"gain":"64x",
  "fs":18000,"duty":{"blue":60,"amber":40},"n":4,"sat":false,
  "dark1":[...10],"blue":[...10],"dark2":[...10],"amber":[...10],
- "diff_blue":[...10],"diff_amber":[...10],"net_blue":[...10],"net_amber":[...10]}
+ "diff_blue":[...10],"diff_amber":[...10],"net_blue":[...10],"net_amber":[...10],
+ "rise_blue":[...10],"rise_amber":[...10]}
 ```
 
 | Field | Meaning |
@@ -148,48 +152,63 @@ Sent once after every dark → blue → dark → amber sequence finishes: one pe
 | `seq` | Counter of test sequences since boot |
 | `ms` | Firmware uptime in ms when the sequence finished |
 | `kind` | `"sample"` (from `t` or `T`) or `"cal"` (one run of a calibration, from `z`) |
-| `attempt`, `max_attempts` | Only for `"sample"`: which attempt this is (1, 2, …) and the most the firmware will make. See `retest` in section 2.7 |
+| `run`, `runs` | For `"sample"`: which run of this test (1 = the first test at the user's settings) and how many are planned. `runs` is 1 until a confirmation sweep starts, then 1 + the sweep's runs. For `"cal"`: see below |
+| `pass` | Only for `"sample"`: 0 = first test at the user's settings, 1, 2 … = pass of the confirmation sweep |
 | `step`, `steps` | Only for `"cal"`: which gain/duty step of the calibration grid this is (1 … `steps`). Steps can be skipped (section 2.8), so `step` may jump |
 | `run`, `runs` | Only for `"cal"`: which run of this step (1 … `runs`) |
 | `pct` | Only for `"cal"`: how far the whole calibration is, 0 to 100. For a progress bar |
-| `gain`, `fs`, `duty` | Settings used for the whole sequence |
+| `gain`, `fs`, `duty` | Settings used for this sequence (a sweep run uses its own gain and the same duty for both LEDs) |
 | `n` | Samples averaged per phase |
 | `sat` | `true` if any channel saturated in any phase |
 | `dark1`, `blue`, `dark2`, `amber` | Raw counts per phase |
 | `diff_blue`, `diff_amber` | `blue - dark1` and `amber - dark2`, signed |
-| `net_blue`, `net_amber` | Only for `"sample"` when `cal_match` is true: the diff minus the calibration's mean diff for these settings, signed |
+| `net_blue`, `net_amber` | Only for `"sample"` when the calibration has usable points for this sequence's settings: the diff minus the calibration's mean diff, signed |
+| `rise_blue`, `rise_amber` | Only for `"sample"`: last minus first of the `n` samples of the blue / amber phase, per channel, signed. Reflected or scattered light stays flat; the fluorescence of live cells changes in the first second of light (fluorescence induction), so a rise in F8 that F3 does not show points to live cells. Diagnostic only, not used by the rule yet |
 
 All the numbers are worked out by the firmware. The GUI only shows them.
 
 ### 2.7 `detect`: the firmware's detection decision
 
 ```json
-{"t":"detect","test_seq":7,"state":"cyano","label":"Cyanobacteria likely",
+{"t":"detect","test_seq":19,"state":"cyano","label":"Cyanobacteria likely",
  "why":{"chl":1234,"pc":880,"ratio_pct":71,"chl_min":300,"pc_min":400,"ratio_min_pct":40,
- "cal":true,"attempt":1}}
+ "cal":true,"run":13,"runs":13,"pass":2,"gain":"256x","duty_blue":50,"duty_amber":50,
+ "run_state":"cyano"},
+ "votes":{"clear":0,"algae":1,"cyano":12,"amber_only":0,"near":0,"invalid":0}}
 ```
 
 | Field | Meaning |
 |---|---|
 | `test_seq` | `seq` of the `test` message this decision is based on |
-| `state` | `"clear"`, `"algae"`, `"cyano"`, `"retest"` or `"uncertain"` (see below) |
+| `state` | `"clear"`, `"algae"`, `"cyano"`, `"confirm"` or `"uncertain"` (see below) |
 | `label` | Short text the GUI shows in the banner |
-| `why` | Optional object of name → number, boolean or string. The GUI shows these as text and does not interpret them |
+| `why` | Optional object of name → number, boolean or string. The GUI shows these as text and does not interpret them. Currently: the signals and thresholds of this run, `run`/`runs`/`pass` and the settings of this run, `run_state` (+ `run_reason`) = what this run alone said, `reason` = why the reported `state` is uncertain |
+| `votes` | How many runs of this test so far said `clear`, `algae`, `cyano`, `amber_only`, `near` (too close to a threshold) or `invalid` (saturated, no calibration point). Sample tests only |
 
 | `state` | Meaning |
 |---|---|
 | `clear` | No fluorescence signal above the thresholds |
 | `algae` | Signal under blue (chlorophyll), none or little under amber: algae, but not clearly cyanobacteria |
 | `cyano` | Signal under **both** blue and amber: cyanobacteria likely |
-| `retest` | Signal under amber but not under blue. Real cells always show chlorophyll, so this is most likely amber light reflecting into the sensor. **Not a final answer**: the firmware repeats the sequence by itself and another `test` + `detect` follow |
-| `uncertain` | Saturation, not calibrated, no usable calibration point for these settings, a value too close to a threshold, or still amber-only after the last attempt |
+| `confirm` | **Not a final answer.** The first test saw something (anything but `clear`), so the firmware repeats the test at other settings by itself (the confirmation sweep below). More `test` + `detect` pairs follow |
+| `uncertain` | Saturation, not calibrated, no usable calibration point, too close to a threshold, amber signal only (`amber_only`), the runs disagree (`inconsistent`) or too few runs gave an answer (`few_valid`). `why.reason` says which |
 
-Detection is only ever based on a complete sample test sequence (dark and both LEDs).
+**Confirmation sweep.** If the first test (at the user's settings) is not `clear` and a
+calibration is stored, the firmware tests the same sample again at other settings: for duty
+50 % and then 100 % (both LEDs at that duty), the 3 most sensitive gains that have usable
+calibration points at that duty. That is one pass of up to 6 runs; a second pass runs the same
+settings in reverse order, so a sample that changes over time (light history, settling) shows
+up as a difference between the passes. Every run gives a `test` and a `detect` with state
+`confirm`, except the last, whose `detect` carries the final answer from the votes of all runs
+(first test included): at least 50 % of the runs must give an answer (not `invalid`) and at
+least 67 % of those must agree, otherwise `uncertain`. The gain is set back afterwards. A whole
+test with sweep takes about 13 sequences, roughly 25 s.
+
+Detection is only ever based on complete sample test sequences (dark and both LEDs).
 Single and stream readings never produce a `detect`. The firmware sends exactly one `detect`
-after every `test` of kind `"sample"`, and none after `"cal"`. One `t` gives up to
-`max_attempts` test/detect pairs: every pair but the last has state `retest`. The exact rule
-and thresholds are the firmware's business and are expected to change after testing. The
-`why` fields shown here are an example only.
+after every `test` of kind `"sample"`, and none after `"cal"`. The exact rule, the sweep
+settings and the thresholds are the firmware's business and are expected to change after
+testing. The `why` fields shown here are an example only.
 
 The GUI shows "no data" until the first `detect`.
 
@@ -314,8 +333,8 @@ other non-printable character with `?`. The GUI shows errors in the log and may 
 
 | Command | Action |
 |---|---|
-| `t` | Run one test (dark, blue, dark, amber). Sends a `reading` per phase, then `test`, then `detect`. If the result is `retest`, the firmware repeats this by itself, up to `max_attempts` times |
-| `T` | Automatic tests on or off. When turned off, the running test (including its retests) still finishes |
+| `t` | Run one test (dark, blue, dark, amber). Sends a `reading` per phase, then `test`, then `detect`. If the result is `confirm`, the confirmation sweep follows by itself (section 2.7) |
+| `T` | Automatic tests on or off. When turned off, the running test (including its sweep) still finishes |
 | `x` | Abort: stops the running test or calibration at once (no `test`, `detect` or `cal`) and turns `auto` off |
 | `z` | Calibrate with clean water in the box over the whole gain/duty grid (section 2.8). Takes about 15 to 20 minutes. Sends `reading`s and a `test` with `kind:"cal"` per run, two `calpt` per step, then `cal`. No `detect`. Afterwards the gain is set back to what it was |
 | `Z` | Forget the stored calibration (also erases it from flash) |
@@ -347,10 +366,10 @@ answered with `error` `busy` and changes nothing.
   can reach about **5 readings per second**. The firmware sets the rate and reports it in
   `stream_ms`.
 - A test sequence takes about 4 × (LED settle time + `n` readings). With `n` = 4 that is
-  roughly 2 seconds. With retests a `t` can take up to `max_attempts` × that. A calibration
+  roughly 2 seconds. With a confirmation sweep a `t` takes up to 13 × that, about 25 s. A calibration
   takes up to 110 steps × `runs` × that: about 17 minutes with 5 runs, less when steps are skipped.
 - At 115200 baud the link carries about 11 kB/s. A `reading` line is about 200 bytes, so 5 Hz
-  uses under 10 %. A `test` line is up to about 800 bytes, a `cal` line about 500, a `calpt`
+  uses under 10 %. A `test` line is up to about 1000 bytes, a `cal` line about 500, a `calpt`
   line about 200.
 
 ## 5. Example session
@@ -358,7 +377,7 @@ answered with `error` `busy` and changes nothing.
 ```
 → (GUI opens port, board resets)
 ← ets Jan  8 2013,rst cause:2, boot mode:(3,6)          (boot noise, goes to log)
-← {"t":"hello","fw":"sensor-test","fw_ver":"0.4.0","proto":3,"board":"d1_mini"}
+← {"t":"hello","fw":"sensor-test","fw_ver":"0.5.0","proto":4,"board":"d1_mini"}
 ← {"t":"state","led":"off","duty":{"blue":50,"amber":50},"cycle":false,"stream":false,"stream_ms":200,"busy":false,"auto":false,"auto_ms":5000,"calibrating":false,"cal":false,"cal_match":false,"gain":"64x","atime":29,"astep":599,"fs":18000,"sensor_ok":true}
 → b
 ← {"t":"state","led":"blue",...}
@@ -370,7 +389,7 @@ answered with `error` `busy` and changes nothing.
 ← {"t":"state","led":"off",...,"stream":false,"busy":true,...}
 ← {"t":"reading","seq":3,...,"src":"test","phase":"dark1",...}
 ← ... blue, dark2, amber ...
-← {"t":"test","seq":1,"kind":"sample","attempt":1,...,"diff_blue":[...],"diff_amber":[...]}
+← {"t":"test","seq":1,"kind":"sample","run":1,"runs":1,"pass":0,...,"diff_blue":[...],"diff_amber":[...]}
 ← {"t":"detect","test_seq":1,"state":"uncertain","label":"Uncertain: not calibrated","why":{...}}
 ← {"t":"state","led":"off",...,"busy":false,...}
 → z                                                      (clean water in the box)
@@ -392,8 +411,8 @@ answered with `error` `busy` and changes nothing.
 - **Guided calibration (later).** The GUI currently only asks the user to put the sensor in
   clean water before sending `z`. A step-by-step guide may come later; it should not need new
   firmware messages.
-- **Retest at other settings.** The grid makes it possible for a retest to use a more sensitive
-  gain or duty (e.g. more blue light when only amber showed a signal). Not implemented yet.
+- **Confirmation sweep settings** (duties, number of gains and passes, vote limits): first
+  guesses, to be tuned from the bench logs.
 - Detection rule, thresholds, calibration checks and the final `why` fields: decided from
   spirulina, chlorella and clean-water tests.
 - Whether a direct gain command (e.g. `pg64`) and integration-time commands are worth adding.

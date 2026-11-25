@@ -9,7 +9,7 @@
  *                          (walks every gain x duty 10..100 %, about 17 minutes)
  *   loop:  bs_update(now_ms);
  *          bs_start_sequence(BS_SEQ_SAMPLE) when a measurement is wanted;
- *          if (bs_take_result(&m, &d) && d.state != BS_DET_RETEST) { ... use / log d.state ... }
+ *          if (bs_take_result(&m, &d) && d.state != BS_DET_CONFIRM) { ... use / log d.state ... }
  *
  * Results are handed out once: each bs_take_* returns true once per new item.
  * The calibration is kept in the board's non-volatile store (bs_hw_store_*) and loaded by
@@ -56,8 +56,10 @@ bs_result_t bs_request_reading(void);   /* ok if one is already pending */
 bool        bs_reading_pending(void);   /* a single reading is in progress */
 
 /* ---- Test sequence: dark1 -> blue -> dark2 -> amber, LEDs off afterwards ----
-   SAMPLE: one test; repeated automatically while the result is amber-only (BS_DET_RETEST),
-           up to cfg.detect.max_attempts sequences.
+   SAMPLE: one test at the current settings. If it is not "clear" (and a calibration exists),
+           a confirmation sweep follows by itself: cfg.detect.confirm_passes passes over the
+           duties cfg.detect.confirm_duty x the cfg.detect.confirm_gains most sensitive usable
+           gains (2 x 2 x 3 = 12 more sequences by default). The gain is set back afterwards.
    CAL:    the calibration grid: for every gain and duty step (both LEDs at that duty),
            cfg.cal.runs sequences with clean water. The gain steps through all values and is
            set back afterwards. If the grid has usable points it replaces the stored one. */
@@ -75,8 +77,9 @@ bs_result_t     bs_clear_calibration(void);    /* also erases it from the store 
 /* ---- Outputs, each handed out once ---- */
 /* A finished reading: a single reading, or one phase of a sequence (from_sequence = true). */
 bool bs_take_reading(bs_reading_t *out);
-/* A finished sequence (one per attempt / calibration run). For BS_SEQ_CAL, d->state is
-   BS_DET_NO_DATA. For SAMPLE, BS_DET_RETEST means another sequence of this test follows. */
+/* A finished sequence (one per run / calibration run). For BS_SEQ_CAL, d->state is
+   BS_DET_NO_DATA. For SAMPLE, BS_DET_CONFIRM means more sequences of this test follow;
+   d->run_state is what this sequence alone said, d->votes the tally so far. */
 bool bs_take_result(bs_measurement_t *m, bs_detection_t *d);
 /* A calibration grid step finished: its blue and amber points are in bs_get_calibration(). */
 bool bs_take_cal_step(uint8_t *gain_index, uint8_t *duty_step);

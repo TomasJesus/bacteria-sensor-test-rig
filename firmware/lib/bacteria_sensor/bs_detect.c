@@ -14,9 +14,11 @@
  *   clear      neither signal
  *   cyano      BOTH signals, and a high enough ratio
  *   algae      blue signal, amber low (or ratio low)
- *   amber only amber signal without blue. Real cells always contain chlorophyll, so this is
- *              most likely amber light reflecting into F7. Reported as uncertain/amber_only;
- *              bs_sensor.c retests instead while it has attempts left.
+ *   amber only amber signal without blue: reflection / scatter into F7, or cyanobacteria
+ *              (their chlorophyll fluoresces weakly under blue). Reported as uncertain/amber_only.
+ *
+ * Confirmation: a first result that is not "clear" is repeated by bs_sensor.c at other gains and
+ * duties; bs_confirm_verdict() turns the votes of all runs into the final answer.
  *
  * Integer maths only (the ESP8266 has no floating point unit).
  */
@@ -34,7 +36,12 @@ void bs_detect_default_cfg(bs_detect_cfg_t *cfg)
     cfg->drift_pct     = 3;
     cfg->ratio_min_pct = 40;
     cfg->margin_pct    = 10;
-    cfg->max_attempts  = 3;
+    cfg->confirm_passes    = 2;   /* second pass in reverse order: shows drift over time */
+    cfg->confirm_gains     = 3;
+    cfg->confirm_duty[0]   = 50;  /* lower light first (light changes the cells' response) */
+    cfg->confirm_duty[1]   = 100;
+    cfg->confirm_valid_pct = 50;
+    cfg->confirm_agree_pct = 67;
 }
 
 void bs_compute_diffs(bs_measurement_t *m, const bs_cal_t *cal)
@@ -75,6 +82,8 @@ static void set(bs_detection_t *out, bs_det_state_t state, bs_det_reason_t reaso
 {
     out->state  = state;
     out->reason = reason;
+    out->run_state  = state;
+    out->run_reason = reason;
 }
 
 void bs_detect(const bs_measurement_t *m, const bs_detect_cfg_t *cfg, const bs_cal_t *cal,
@@ -158,6 +167,68 @@ void bs_detect(const bs_measurement_t *m, const bs_detect_cfg_t *cfg, const bs_c
     }
 }
 
+bool bs_needs_confirm(const bs_detection_t *d)
+{
+    return d->run_state != BS_DET_CLEAR && d->run_reason != BS_REASON_NOT_CALIBRATED;
+}
+
+bs_vote_t bs_vote_of(const bs_detection_t *d)
+{
+    switch (d->run_state) {
+    case BS_DET_CLEAR: return BS_VOTE_CLEAR;
+    case BS_DET_ALGAE: return BS_VOTE_ALGAE;
+    case BS_DET_CYANO: return BS_VOTE_CYANO;
+    default: break;
+    }
+    if (d->run_reason == BS_REASON_AMBER_ONLY)     return BS_VOTE_AMBER_ONLY;
+    if (d->run_reason == BS_REASON_NEAR_THRESHOLD) return BS_VOTE_NEAR;
+    return BS_VOTE_INVALID;
+}
+
+void bs_confirm_verdict(const uint8_t votes[BS_NUM_VOTES], const bs_detect_cfg_t *cfg,
+                        bs_det_state_t *state, bs_det_reason_t *reason)
+{
+    int32_t total = 0, valid = 0;
+    int v, best = BS_VOTE_CLEAR;
+
+    for (v = 0; v < BS_NUM_VOTES; v++) {
+        total += votes[v];
+        if (v != BS_VOTE_INVALID) {
+            valid += votes[v];
+            if (votes[v] > votes[best]) best = v;
+        }
+    }
+    *state  = BS_DET_UNCERTAIN;
+    *reason = BS_REASON_NONE;
+    if (total == 0 || valid * 100 < total * cfg->confirm_valid_pct) {
+        *reason = BS_REASON_FEW_VALID;
+        return;
+    }
+    if ((int32_t)votes[best] * 100 < valid * cfg->confirm_agree_pct) {
+        *reason = BS_REASON_INCONSISTENT;
+        return;
+    }
+    switch (best) {
+    case BS_VOTE_CLEAR: *state = BS_DET_CLEAR; break;
+    case BS_VOTE_ALGAE: *state = BS_DET_ALGAE; break;
+    case BS_VOTE_CYANO: *state = BS_DET_CYANO; break;
+    case BS_VOTE_AMBER_ONLY: *reason = BS_REASON_AMBER_ONLY; break;
+    default:                 *reason = BS_REASON_NEAR_THRESHOLD; break;
+    }
+}
+
+const char *bs_vote_name(bs_vote_t v)
+{
+    switch (v) {
+    case BS_VOTE_CLEAR:      return "clear";
+    case BS_VOTE_ALGAE:      return "algae";
+    case BS_VOTE_CYANO:      return "cyano";
+    case BS_VOTE_AMBER_ONLY: return "amber_only";
+    case BS_VOTE_NEAR:       return "near";
+    default:                 return "invalid";
+    }
+}
+
 const char *bs_det_state_name(bs_det_state_t s)
 {
     switch (s) {
@@ -165,7 +236,7 @@ const char *bs_det_state_name(bs_det_state_t s)
     case BS_DET_ALGAE:     return "algae";
     case BS_DET_CYANO:     return "cyano";
     case BS_DET_UNCERTAIN: return "uncertain";
-    case BS_DET_RETEST:    return "retest";
+    case BS_DET_CONFIRM:   return "confirm";
     default:               return "no_data";
     }
 }
@@ -178,6 +249,8 @@ const char *bs_det_reason_name(bs_det_reason_t r)
     case BS_REASON_AMBER_ONLY:       return "amber_only";
     case BS_REASON_NOT_CALIBRATED:   return "not_calibrated";
     case BS_REASON_NO_CAL_POINT:     return "no_cal_point";
+    case BS_REASON_INCONSISTENT:     return "inconsistent";
+    case BS_REASON_FEW_VALID:        return "few_valid";
     default:                         return "";
     }
 }
@@ -188,14 +261,16 @@ const char *bs_det_label(const bs_detection_t *d)
     case BS_DET_CLEAR:  return "No algae signal";
     case BS_DET_ALGAE:  return "Algae, not clearly cyanobacteria";
     case BS_DET_CYANO:  return "Cyanobacteria likely";
-    case BS_DET_RETEST: return "Amber signal only (likely reflection), testing again";
+    case BS_DET_CONFIRM: return "Signal seen, confirming at other settings";
     case BS_DET_UNCERTAIN:
         switch (d->reason) {
         case BS_REASON_SATURATED:        return "Uncertain: sensor saturated";
         case BS_REASON_NEAR_THRESHOLD:   return "Uncertain: too close to a threshold";
-        case BS_REASON_AMBER_ONLY:       return "Uncertain: amber signal only, every attempt";
+        case BS_REASON_AMBER_ONLY:       return "Uncertain: amber signal only (no chlorophyll under blue)";
         case BS_REASON_NOT_CALIBRATED:   return "Uncertain: not calibrated";
         case BS_REASON_NO_CAL_POINT:     return "Uncertain: no usable calibration for this gain / duty";
+        case BS_REASON_INCONSISTENT:     return "Uncertain: results differ between settings";
+        case BS_REASON_FEW_VALID:        return "Uncertain: too few settings gave an answer";
         default:                         return "Uncertain";
         }
     default:

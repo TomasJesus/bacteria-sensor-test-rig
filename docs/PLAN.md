@@ -35,7 +35,7 @@ Rules that follow from this:
 │       ▼                                                                         │
 │  lib/bench_link/  ───────▶  lib/bacteria_sensor/   ◀── PORTABLE, goes on boat   │
 │  commands, JSON,            measurement state machine, averaging,               │
-│  cycle, stream, auto        dark subtraction, calibration, detection, retests   │
+│  cycle, stream, auto        dark subtraction, calibration, detection, sweep     │
 │  (BENCH ONLY)               │                                                   │
 │                             ▼  bs_hw.h (interface, C)                           │
 │                        lib/bs_hw_arduino/  ◀── thin hardware layer, per board   │
@@ -84,6 +84,25 @@ Alternatives considered for the GUI: Tkinter (dated, awkward with streaming data
   and shows up at 680 nm (F8 under amber). Turbidity is the other candidate: powder scatters
   more amber light into F7 than clean water does, and the calibration only covers clean water.
   The rule below still treats amber-only as suspect until control tests decide it.
+- **Timing (literature, Nov 2026).** The emission itself is instantaneous (nanoseconds), so no
+  exposure time is needed before fluorescence appears. But how much light comes back depends on
+  the cells' recent light history, on several time scales:
+  - **First second of light (fluorescence induction, "Kautsky effect"):** in live cells the
+    chlorophyll fluorescence rises within milliseconds and keeps changing for up to about a
+    second, faster with more light. One phase here is ~20 ms settle + 4 × ~100 ms readings,
+    so the 4 samples sit on that curve. The firmware reports `rise_blue` / `rise_amber` (last
+    minus first sample). Reflection, scatter and dissolved phycocyanin stay flat; a rise in F8
+    that F3 does not show points to live cells (dried powder may show none).
+  - **10–30 s:** cyanobacteria kept in the dark are in a low-fluorescence state ("state 2") and
+    switch to the high one within 10–30 s of light. Several minutes of dark brings them back.
+  - **Seconds to minutes:** strong blue-green light activates the orange carotenoid protein
+    in cyanobacteria, which quenches the phycobilisome (phycocyanin) fluorescence. Blue comes
+    before amber in every sequence, and a sweep lights the sample for ~25 s, so the amber signal
+    may drop over a test.
+  Consequences: fixed phase timing (already), a fixed dark wait before testing (a few minutes
+  with the lid closed after changing the sample; the lab norm for dark adaptation is 10–20
+  min), and a second sweep pass in reverse order so a drift over time is visible in the data
+  instead of being mistaken for a gain or duty effect.
 
 ### Signal chain
 
@@ -119,12 +138,20 @@ Alternatives considered for the GUI: Tkinter (dated, awkward with streaming data
    - `clear` if `chl` and `pc` are both below their thresholds.
    - `cyano` only with a signal under **both** LEDs (`chl` and `pc` above, `ratio` above its minimum).
    - `algae` if `chl` is above and `pc` (or the ratio) is low.
-   - Amber only (`pc` above, `chl` below): treated as suspect (reflection / scatter). The
-     module reports `retest` and repeats the whole sequence by itself, up to 3 attempts in total.
-     Still amber-only on the last attempt: `uncertain` (`amber_only`). **Open:** see the caveat
-     above; cyanobacteria may genuinely look like this. To be decided from control tests.
-   - Possible next step, made possible by the grid: retest at a more sensitive setting (higher
-     gain or blue duty) instead of the same one.
+   - Amber only (`pc` above, `chl` below): `uncertain` (`amber_only`). **Open:** see the caveat
+     above; cyanobacteria may genuinely look like this. To be decided from the bench logs.
+7. **Confirmation sweep.** If the first test (at the user's settings) is not `clear` and a
+   calibration exists, the module repeats the test at other settings by itself: for duty 50 %
+   then 100 % (both LEDs), the 3 most sensitive gains with usable calibration points at that
+   duty (one pass, up to 6 runs), then the same settings in reverse order (second pass): up to
+   13 sequences, about 25 s. Each run is decided on its own (with its own grid point) and
+   counted as a vote: clear, algae, cyano, amber_only, near (threshold) or invalid (saturated,
+   no point). Final answer: the most common vote if at least 50 % of the runs gave an answer and
+   at least 67 % of those agree, otherwise `uncertain` (`inconsistent` / `few_valid`).
+   Why: a real signal scales with gain and duty and stays above threshold at all of them; a
+   noise spike or a threshold set too tight at one setting does not. The per-run results in the
+   log show which settings disagree, and pass 1 vs pass 2 shows drift over time. Settings and
+   vote limits are first guesses (`bs_detect_default_cfg`).
 
 All numbers above are placeholders, set from spirulina vs chlorella vs clean-water tests.
 Known limits to state in the report:
@@ -221,7 +248,7 @@ test sequence). It is replaced, not extended. These parts move over:
 2. `bench_link`: line parser (rules in PROTOCOL.md section 3.1) and JSON writer.
    `hello`, `state`, `reading`, `error`, all LED and sensor commands, streaming at about 5 Hz.
 3. Test sequence as a state machine, with averaging, `test` message, abort, auto mode.
-4. Calibration (`z`/`Z`, saved in flash), detection rule with retests, `detect` and `cal` messages.
+4. Calibration (`z`/`Z`, saved in flash), detection rule with confirmation sweep, `detect` and `cal` messages.
 5. Native unit tests for detection and the command parser.
 6. Tune thresholds from test data.
 
@@ -240,6 +267,8 @@ test sequence). It is replaced, not extended. These parts move over:
   Its fake readings and decisions are canned or randomised; it is not a second implementation
   of the detection rule.
 - `main_window.py`: the window and widgets.
+- `cal_view.py`: the Calibration tab.
+- `session_log.py`: the session log file (below).
 
 `serial_link` and `fake_device` offer the same interface, so the window does not know which one
 it is talking to.
@@ -311,6 +340,15 @@ it is talking to.
   about 2 s; banner marked stale if `auto` is on and no `detect` for about 2 × `auto_ms`.
 - Non-JSON lines, unknown message types and errors go to the log panel.
 - A free-text command box so any command can be sent by hand.
+- **Session log file.** From the moment the program starts, every line from the device (JSON
+  unchanged), every command sent, connects/disconnects and user notes go to
+  `gui/logs/log_YYMMDD_hhmmss.txt` (start time), one tab-separated line each:
+  `pc_time  sample_label  kind  text`. The stored calibration table is read (`k`) after every
+  connect, so each connection in the log starts with the full calibration; a new calibration
+  writes its points as it runs. Flushed after every line.
+- **Sample label buttons** (clean water, spirulina low/high, chlorella low/high): what the user
+  says is in the box. Only written to the log (column 2 and a LABEL line), never sent to the
+  firmware, never used for any decision. Plus a note box for free-text notes in the log.
 - After connecting, wait for `hello`; send `v` after about 3 s if it does not come.
 
 ### Calibration
@@ -328,8 +366,6 @@ it is talking to.
 
 ### Maybe later
 
-- "Record CSV" button that saves every received message with a PC timestamp, as test evidence.
-  This is recording, not processing.
 - Small history plot per channel.
 
 ### Not planned
@@ -349,7 +385,7 @@ it is talking to.
 | 6 | Detection | Calibration + detection rule; spirulina, chlorella and clean water told apart in repeated bench tests (or the limits documented honestly if not) |
 | 6b | Calibration | Firmware calibration grid (done, needs bench check) + guided calibration in the GUI (later) |
 | 7 | Ready for the boat | `lib/bacteria_sensor/` builds for the Nano ESP32 with the boat's pins, without the bench layer |
-| 8 | Optional extras | CSV recording, history plot |
+| 8 | Optional extras | History plot (session log done) |
 
 ## 8. Testing
 
@@ -358,7 +394,8 @@ it is talking to.
   output by hand and reports back.
 - GUI: develop against `--fake`. Every feature must work there first.
 - End to end: calibrate with clean water, then repeated test sequences with clean water, chlorella
-  and spirulina at a few concentrations. Record the `test` and `detect` messages as evidence.
+  and spirulina at a few concentrations, each with its sample label set in the GUI. The session
+  log files are the evidence and the data for tuning the rule.
 
 ## 9. Known pitfalls
 
@@ -377,11 +414,16 @@ it is talking to.
 - Detection thresholds, margins and whether F8 under amber should count towards `pc`.
 - Default `n` (samples per phase), stream rate, integration time and gain.
 - Whether log scale should be the default in the GUI.
-- Calibration check limits (runs, noise limits, 3 % drift term) and the number of retests.
+- Calibration check limits (runs, noise limits, 3 % drift term) and the sweep settings / vote
+  limits.
+- Clean water after a fresh fill drifted from "clear" towards the threshold: does a refill change
+  the reflection more than the 5 back-to-back calibration runs show (the noise term then
+  underestimates the real spread)? To be checked in the logs.
 - Whether amber-only should count as cyanobacteria (see the caveat in section 4), and whether
   F8 under amber should be used as a second cyanobacteria signal.
 - Turbidity: whether to correct F7 under amber by the scatter seen in F6.
-- Whether CSV recording is needed for the report.
+- Whether `rise_*` (fluorescence induction) separates live cells from reflection well enough to
+  be used by the rule.
 - Nano ESP32: pins (custom PCB), PWM API, native USB serial. Expected to touch only the
   hardware layer.
 - How the boat firmware schedules measurements (how often, while moving or stopped) and what it

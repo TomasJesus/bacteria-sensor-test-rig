@@ -6,7 +6,11 @@
  *   job:     NONE, SINGLE (one reading) or SEQ (test sequence: 4 phases x n samples)
  *
  * A SEQ job can run several sequences back to back:
- *   SAMPLE: repeats while the result is amber-only, up to max_attempts.
+ *   SAMPLE: one sequence at the user's settings. If it is not "clear", a confirmation sweep
+ *           follows: for each sweep duty (50 %, 100 %) the most sensitive gains with usable
+ *           calibration points, in two passes (the second in reverse order, so a change of the
+ *           sample over time shows up as a difference between the passes). The votes of all
+ *           runs give the final answer (bs_confirm_verdict).
  *   CAL:    walks the calibration grid: for every gain, for every duty step, cfg.cal.runs
  *           sequences in clean water with both LEDs at that duty. Each step gives one blue and
  *           one amber grid point. At the end the grid is checked and saved.
@@ -65,6 +69,7 @@ static struct {
     bs_phase_t phase;
     uint8_t  samples_done;
     uint32_t sum[BS_NUM_CH];
+    uint16_t first[BS_NUM_CH];  /* first sample of the phase (for rise_*) */
     uint8_t  phase_sat[BS_NUM_CH];
     bs_measurement_t meas;
 
@@ -75,7 +80,15 @@ static struct {
     bs_cal_acc_t acc_amber;
     uint8_t      cal_gain;    /* current grid step */
     uint8_t      cal_duty;    /* duty step index */
-    uint8_t      user_gain;   /* gain to go back to afterwards */
+    uint8_t      user_gain;   /* gain to go back to after a calibration or sweep */
+
+    /* confirmation sweep of a SAMPLE job */
+    uint8_t plan_gain[BS_CONFIRM_MAX_RUNS];
+    uint8_t plan_duty[BS_CONFIRM_MAX_RUNS];
+    uint8_t plan_pass[BS_CONFIRM_MAX_RUNS];
+    uint8_t plan_n;
+    uint8_t plan_idx;         /* next run of the plan */
+    uint8_t votes[BS_NUM_VOTES];
 
     /* outputs, handed out once */
     bool             reading_ready;
@@ -171,13 +184,21 @@ static bool calibrating(void)
     return s.job == JOB_SEQ && s.meas.kind == BS_SEQ_CAL;
 }
 
+/* After a calibration or sweep: back to the gain the user had set. */
+static void restore_gain(void)
+{
+    if (s.gain_index != s.user_gain) {
+        s.gain_index = s.user_gain;
+        if (s.sensor_ok) {
+            bs_hw_sensor_set_gain(s.gain_index);
+        }
+    }
+}
+
 /* A calibration stopped early: back to the user's gain and the calibration in flash. */
 static void cancel_calibration(void)
 {
-    s.gain_index = s.user_gain;
-    if (s.sensor_ok) {
-        bs_hw_sensor_set_gain(s.gain_index);
-    }
+    restore_gain();
     store_read();
 }
 
@@ -191,6 +212,8 @@ static void sensor_failed(bs_result_t err)
     s.job = JOB_NONE;
     if (was_cal) {
         cancel_calibration();
+    } else if (was_sequence) {
+        s.gain_index = s.user_gain; /* sent to the sensor when it comes back (bs_retry_sensor) */
     }
     if (was_sequence) {
         apply_led(BS_LED_OFF, 0);
@@ -225,13 +248,15 @@ static void end_job(void)
     s.job = JOB_NONE;
 }
 
-/* Start the next sequence of the same job / grid step (retest or next run). */
+/* Start the next sequence of the same job / grid step (next sweep run or calibration run). */
 static void next_sequence(void)
 {
     s.meas.attempt++;
     s.meas.sat = false;
     memset(s.meas.phase_sat, 0, sizeof(s.meas.phase_sat));
     memset(s.meas.raw, 0, sizeof(s.meas.raw));
+    memset(s.meas.rise_blue, 0, sizeof(s.meas.rise_blue));
+    memset(s.meas.rise_amber, 0, sizeof(s.meas.rise_amber));
     s.phase = BS_PHASE_DARK1;
     begin_phase();
 }
@@ -324,6 +349,94 @@ static void cal_run_done(void)
     }
 }
 
+/* ---- confirmation sweep ---- */
+
+/* Plan the sweep from the calibration. Returns the number of runs planned (0 = none). */
+static uint8_t plan_confirm(void)
+{
+    const bs_detect_cfg_t *c = &s.cfg.detect;
+    uint8_t one_gain[BS_CONFIRM_DUTIES * BS_CONFIRM_MAX_GAIN];
+    uint8_t one_duty[BS_CONFIRM_DUTIES * BS_CONFIRM_MAX_GAIN];
+    uint8_t n = 0, k, i, p, g[BS_CONFIRM_MAX_GAIN];
+
+    /* One pass: lower duty first, most sensitive gain first. */
+    for (k = 0; k < BS_CONFIRM_DUTIES; k++) {
+        uint8_t ng = bs_cal_best_gains(&s.cal, c->confirm_duty[k], c->confirm_gains, g);
+        for (i = 0; i < ng; i++) {
+            one_gain[n] = g[i];
+            one_duty[n] = c->confirm_duty[k];
+            n++;
+        }
+    }
+    /* Passes alternate forwards and backwards. */
+    s.plan_n = 0;
+    for (p = 0; p < c->confirm_passes; p++) {
+        for (i = 0; i < n; i++) {
+            uint8_t j = (p % 2 == 0) ? i : (uint8_t)(n - 1 - i);
+            s.plan_gain[s.plan_n] = one_gain[j];
+            s.plan_duty[s.plan_n] = one_duty[j];
+            s.plan_pass[s.plan_n] = (uint8_t)(p + 1);
+            s.plan_n++;
+        }
+    }
+    s.plan_idx = 0;
+    return s.plan_n;
+}
+
+static void begin_confirm_run(void)
+{
+    uint8_t i = s.plan_idx++;
+    s.gain_index = s.plan_gain[i];
+    if (!bs_hw_sensor_set_gain(s.gain_index)) {
+        sensor_failed(BS_ERR_SENSOR_TIMEOUT);
+        return;
+    }
+    s.meas.gain_index = s.gain_index;
+    s.meas.duty_blue  = s.plan_duty[i];
+    s.meas.duty_amber = s.plan_duty[i];
+    s.meas.pass       = s.plan_pass[i];
+    next_sequence();
+}
+
+static void finish_sample(void)
+{
+    hand_out_result();
+    restore_gain();
+    end_job();
+}
+
+/* A SAMPLE sequence finished and s.result_d holds this run's own decision. */
+static void sample_run_done(void)
+{
+    bs_detection_t *d = &s.result_d;
+    s.votes[bs_vote_of(d)]++;
+    memcpy(d->votes, s.votes, sizeof(d->votes));
+
+    if (s.meas.pass == 0) {
+        /* First test. Something seen: confirm it at other settings. */
+        if (bs_needs_confirm(d) && plan_confirm() > 0) {
+            s.meas.attempts_max = (uint8_t)(1 + s.plan_n);
+            d->state  = BS_DET_CONFIRM;
+            d->reason = BS_REASON_NONE;
+            hand_out_result();
+            begin_confirm_run();
+            return;
+        }
+        finish_sample();
+        return;
+    }
+
+    if (s.plan_idx < s.plan_n) {
+        d->state  = BS_DET_CONFIRM;
+        d->reason = BS_REASON_NONE;
+        hand_out_result();
+        begin_confirm_run();
+        return;
+    }
+    bs_confirm_verdict(s.votes, &s.cfg.detect, &d->state, &d->reason);
+    finish_sample();
+}
+
 static void finish_sequence(uint32_t now)
 {
     s.meas.ms = now;
@@ -338,16 +451,7 @@ static void finish_sequence(uint32_t now)
     }
 
     bs_detect(&s.meas, &s.cfg.detect, &s.cal, &s.result_d);
-    if (s.result_d.state == BS_DET_UNCERTAIN && s.result_d.reason == BS_REASON_AMBER_ONLY
-        && s.meas.attempt < s.meas.attempts_max) {
-        /* Amber-only is not a final answer: measure again. */
-        s.result_d.state = BS_DET_RETEST;
-        hand_out_result();
-        next_sequence();
-        return;
-    }
-    hand_out_result();
-    end_job();
+    sample_run_done();
 }
 
 static void fill_reading(bs_reading_t *r, const uint16_t ch[BS_NUM_CH], uint32_t now)
@@ -389,6 +493,7 @@ static void reading_done(const uint16_t ch[BS_NUM_CH], uint32_t now)
     for (i = 0; i < BS_NUM_CH; i++) {
         s.sum[i] += ch[i];
         if (r.sat[i]) s.phase_sat[i] = 1;
+        if (s.samples_done == 0) s.first[i] = ch[i];
     }
     s.samples_done++;
 
@@ -403,6 +508,8 @@ static void reading_done(const uint16_t ch[BS_NUM_CH], uint32_t now)
         s.meas.raw[s.phase][i] = avg;
         r.ch[i]  = avg;
         r.sat[i] = s.phase_sat[i];
+        if (s.phase == BS_PHASE_BLUE)  s.meas.rise_blue[i]  = (int32_t)ch[i] - (int32_t)s.first[i];
+        if (s.phase == BS_PHASE_AMBER) s.meas.rise_amber[i] = (int32_t)ch[i] - (int32_t)s.first[i];
         if (s.phase_sat[i]) {
             s.meas.sat = true;
             s.meas.phase_sat[s.phase] = true;
@@ -441,7 +548,8 @@ bool bs_init(const bs_config_t *cfg)
     memset(&s, 0, sizeof(s));
     s.cfg = *cfg;
     if (s.cfg.samples_per_phase == 0) s.cfg.samples_per_phase = 1;
-    if (s.cfg.detect.max_attempts == 0) s.cfg.detect.max_attempts = 1;
+    if (s.cfg.detect.confirm_passes > BS_CONFIRM_MAX_PASS) s.cfg.detect.confirm_passes = BS_CONFIRM_MAX_PASS;
+    if (s.cfg.detect.confirm_gains > BS_CONFIRM_MAX_GAIN) s.cfg.detect.confirm_gains = BS_CONFIRM_MAX_GAIN;
     if (s.cfg.cal.runs == 0) s.cfg.cal.runs = 1;
     if (s.cfg.gain_index >= BS_NUM_GAINS) s.cfg.gain_index = BS_NUM_GAINS - 1;
     s.duty_blue  = (cfg->duty_blue  > 100) ? 100 : cfg->duty_blue;
@@ -596,10 +704,10 @@ bs_result_t bs_start_sequence(bs_seq_kind_t kind)
     s.meas.duty_amber = s.duty_amber;
     s.meas.n          = s.cfg.samples_per_phase;
     s.job = JOB_SEQ; /* replaces a pending single reading */
+    s.user_gain = s.gain_index;
 
     if (kind == BS_SEQ_CAL) {
         /* Rebuild the table in place, starting at the lowest gain and duty. */
-        s.user_gain = s.gain_index;
         memset(&s.cal, 0, sizeof(s.cal));
         s.cal.runs = s.cfg.cal.runs;
         s.cal.fs   = s.meas.fs;
@@ -610,8 +718,11 @@ bs_result_t bs_start_sequence(bs_seq_kind_t kind)
         return begin_cal_step() ? BS_OK : BS_ERR_SENSOR_TIMEOUT;
     }
 
-    s.meas.attempts_max = s.cfg.detect.max_attempts;
-    s.meas.attempt = 0; /* next_sequence() makes it 1 */
+    s.meas.attempts_max = 1; /* more if a confirmation sweep follows */
+    s.meas.attempt = 0;      /* next_sequence() makes it 1 */
+    s.meas.pass    = 0;
+    s.plan_n = s.plan_idx = 0;
+    memset(s.votes, 0, sizeof(s.votes));
     next_sequence();
     return BS_OK;
 }
@@ -623,6 +734,8 @@ void bs_abort(void)
 {
     if (calibrating()) {
         cancel_calibration();
+    } else if (s.job == JOB_SEQ) {
+        restore_gain(); /* a sweep may have changed it */
     }
     s.job = JOB_NONE;
     s.rd  = RD_IDLE;

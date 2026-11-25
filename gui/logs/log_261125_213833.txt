@@ -1,0 +1,8 @@
+# Bacteria sensor test console: session log
+# started 2026-11-25 21:38:33, GUI protocol 4
+# columns (tab separated): pc_time, sample_label, kind, text
+# kinds: RX line from the device (JSON unchanged), TX command sent, LABEL sample label set,
+#        NOTE user note, INFO connection events, WARN receive problems
+# labels: unlabelled, clean = Clean water, spirulina_low = Spirulina (low), spirulina_high = Spirulina (high), chlorella_low = Chlorella (low), chlorella_high = Chlorella (high)
+2026-11-25 21:38:33.481	unlabelled	INFO	console started
+2026-11-25 21:39:03.203	unlabelled	INFO	log closed

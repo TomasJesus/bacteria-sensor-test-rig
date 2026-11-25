@@ -9,7 +9,7 @@
 
 ## Layout (docs/PLAN.md section 5)
 - `lib/bacteria_sensor/`: PORTABLE module, plain C. `bs_sensor` (LEDs, readings, test sequence
-  state machine, retests, calibration runs, flash record), `bs_detect` (pure analysis + decision),
+  state machine, confirmation sweep, calibration runs, flash record), `bs_detect` (pure analysis + decision),
   `bs_cal` (pure calibration maths + checks), `bs_types.h`, `bs_hw.h` (interface).
 - `lib/bs_hw_arduino/`: implements `bs_hw.h` with Arduino + Adafruit AS7341 + LittleFS (the
   calibration table is the file `/cal.bin`, ~9.3 kB). Pins in `board_pins.h`.
