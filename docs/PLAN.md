@@ -30,12 +30,12 @@ Rules that follow from this:
 ```
 ┌────────────────────────── microcontroller (firmware/) ──────────────────────────┐
 │                                                                                 │
-│  src/main.cpp  (bench app: setup/loop, LED cycle, stream timer, glue)           │
-│       │                     │                                                   │
-│       ▼                     ▼                                                   │
-│  lib/bench_link/       lib/bacteria_sensor/   ◀── PORTABLE, goes on the boat    │
-│  command parser,       measurement state machine, averaging,                    │
-│  JSON line writer      dark subtraction, blank, detection decision              │
+│  src/main.cpp  (Arduino glue only: Serial ↔ bench app)                          │
+│       │                                                                         │
+│       ▼                                                                         │
+│  lib/bench_link/  ───────▶  lib/bacteria_sensor/   ◀── PORTABLE, goes on boat   │
+│  commands, JSON,            measurement state machine, averaging,               │
+│  cycle, stream, auto        dark subtraction, blank, detection decision         │
 │  (BENCH ONLY)               │                                                   │
 │                             ▼  bs_hw.h (interface, C)                           │
 │                        lib/bs_hw_arduino/  ◀── thin hardware layer, per board   │
@@ -149,13 +149,18 @@ busy-waits a few ms per half reading, which is acceptable.
 ```
 firmware/
   platformio.ini        envs: d1_mini (now), nano_esp32 (later), native (unit tests)
-  src/main.cpp          bench app: setup(), loop(), LED cycle, stream timer, glue code
   lib/bacteria_sensor/  PORTABLE plain C: bs_types.h, bs_sensor.c/.h, bs_detect.c/.h, bs_hw.h
   lib/bs_hw_arduino/    hardware layer: bs_hw.h implemented with Arduino + Adafruit (C++),
                         board_pins.h with pins per board
-  lib/bench_link/       BENCH ONLY: line command parser, JSON line writer (plain C)
-  test/                 Unity tests, run with `pio test -e native`
+  lib/bench_link/       BENCH ONLY, plain C: line command parser (bl_parse), JSON line writer
+                        (bl_json), bench app logic (bl_app: commands, busy rules, cycle, stream,
+                        auto test, state change detection)
+  src/main.cpp          only Arduino glue: Serial in → bl_app, bl_app out → Serial
+  test/                 Unity tests, run with `pio test -e native` (needs a PC C compiler)
 ```
+
+Because the bench app logic is plain C too, the whole bench firmware can be tested on the PC
+with a fake hardware layer, not just the detection code.
 
 ### What is reused from the current sketch
 
@@ -197,33 +202,60 @@ test sequence). It is replaced, not extended. These parts move over:
 `serial_link` and `fake_device` offer the same interface, so the window does not know which one
 it is talking to.
 
-### Layout (first idea)
+### Layout (approved for the first version)
 
 ```
-[Port ▼][Refresh][Connect]                ● connected · sensor-test 0.2.0 · d1_mini · last msg 0.1 s
-┌ LEDs ──────────────────────────┐ ┌ Sensor ─────────────────────────────────────────────┐
-│ [Blue] [Amber] [Off] [Cycle]   │ │ [Read once] [Stream] [Test] [Auto test] [Abort]     │
-│ Blue  brightness ════○═══  60% │ │ Gain [-] 64x [+]     [Store blank] [Clear blank] ●  │
-│ Amber brightness ══○═════  40% │ │                                                     │
-└────────────────────────────────┘ └─────────────────────────────────────────────────────┘
-F1 415 nm ▓▓▓░░░░░░░   4120        F6 590 nm ▓▓▓▓▓▓░░░░   9345
-F2 445 nm ▓▓░░░░░░░░   2210        F7 630 nm ▓▓░░░░░░░░   3001
-F3 480 nm ▓▓▓▓▓▓▓▓▓▓  18000 SAT    F8 680 nm ▓▓▓░░░░░░░   6230
-F4 515 nm ▓▓░░░░░░░░   2950        Clear     ▓▓▓▓▓▓▓▓▓▓  18000 SAT
-F5 555 nm ▓░░░░░░░░░   1800        NIR       ▓░░░░░░░░░   1022      [☐ log scale]
-┌ Last test #7 ── table: dark1 / blue / dark2 / amber / diff / net per channel ──────┐
-┌──────────── CYANOBACTERIA LIKELY · chl 1234 · pc 880 · ratio_pct 71 ───────────────┐
-log ─────────────────────────────────────────────────────────────────────────────────
-> raw non-JSON lines and errors appear here                       [send: _______ ⏎]
+┌──────────────────────────────────────────────────────────────────────────────────────────┐
+│ Port [COM5 · USB-SERIAL CH340 ▼] [⟳] [Connect]  ☐ Fake device                            │
+│ ● Connected · sensor-test 0.2.0 · d1_mini · proto 1 · last message 0.2 s ago · lost 0     │
+├──────────────────────┬──────────────────────────┬────────────────────────────────────────┤
+│ LEDs                 │ Sensor                   │ Test & detection                       │
+│ [■Blue][■Amber][Off] │ [Read once] [■Stream]    │ [Run test] [■Auto test] [Abort]        │
+│ [■Cycle]             │ Gain  [−]  64x  [+]      │ [Store blank] [Clear blank]  blank: ✗  │
+│ Blue  ━━━━━○━━━  60% │ [I2C scan]               │                                        │
+│ Amber ━━━○━━━━━  40% │ sensor: OK · fs 18000    │ busy: no                               │
+├──────────────────────┴──────────────────────────┴────────────────────────────────────────┤
+│ Channels   #152 · stream · LED blue 60% · gain 64x · fs 18000         [☐ Log scale]       │
+│ ┌──────────────────────────────────────────────────────────────────────────────────────┐ │
+│ │         SAT                                                                     SAT  │ │
+│ │  ██    ███    ███                  ███                                   ███        │ │
+│ │  ██    ███    ███    ██     ██     ███    ██     ███         ███         ███        │ │
+│ │  F1    F2     F3     F4     F5     F6     F7     F8          NIR       │ Clear      │ │
+│ │ 415nm 445nm  480nm  515nm  555nm  590nm  630nm  680nm       910nm      │            │ │
+│ │ 4120  2210  18000   2950   1800   9345   3001   6230         1022      │ 18000      │ │
+│ └──────────────────────────────────────────────────────────────────────────────────────┘ │
+├──────────────────────────────────────────────────────────────────────────────────────────┤
+│ ███ CYANOBACTERIA LIKELY ███   test #7 · chl 1234 · pc 880 · ratio_pct 71 · …            │
+├──────────────────────────────────────────────────────────────────────────────────────────┤
+│ [Log] [Last test]                                                                        │
+│ 14:02:11  ← hello  sensor-test 0.2.0                                                     │
+│ 14:02:15  ✗ error busy: "b"                                                              │
+│ [☐ show all JSON]                                   send: [______________] [Send]        │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Behaviour
+### Channel bars
 
-- Bars fill as `value / fs`, with `fs` taken from each reading. A bar turns red where the
-  reading's `sat` array says so.
-- Each bar is tinted roughly by its wavelength. Clear is white or grey, NIR dark red.
-- A log-scale toggle, because fluorescence in F7/F8 is small next to excitation leakage in
-  F3/F6. It changes only the display, not the data.
+- Vertical bars in wavelength order (F1 … F8, then NIR), so the panel reads like a spectrum.
+  Clear sits apart after a divider. Each bar shows name, wavelength and raw count.
+- **Every bar is always drawn in the colour of its channel** (fixed constants in `protocol.py`,
+  from a standard wavelength-to-RGB approximation):
+
+  | F1 415 | F2 445 | F3 480 | F4 515 | F5 555 | F6 590 | F7 630 | F8 680 | NIR 910 | Clear |
+  |---|---|---|---|---|---|---|---|---|---|
+  | `#6B00FF` | `#001AFF` | `#00CCFF` | `#12FF00` | `#A3FF00` | `#FFD800` | `#FF3B00` | `#E00000` | `#7A0000` | `#B4B4B4` |
+
+- The bar panel has a fixed dark background in every theme so yellow and lime stay readable.
+- Height is `value / fs` with `fs` from each reading. The log-scale toggle uses
+  `log(1 + value) / log(1 + fs)`. Both change only the display, not the data. Log scale
+  matters because fluorescence in F7/F8 is small next to excitation leakage in F3/F6.
+- **Saturation never changes a bar's colour.** A saturated channel (from the reading's `sat`
+  array) gets a white outline, a **SAT** badge above the bar and its value in bold.
+- Bars dim (stale) if stream is on and no reading has arrived for about 2 s.
+- Drawn by one custom `QPainter` widget, not `QProgressBar`s (those can't be coloured reliably
+  across platforms and can't do badges or log scale).
+
+### Other behaviour
 - All button states (LED, duty, cycle, stream, auto, blank, gain, busy) follow the latest
   `state` message, never what the GUI assumes after sending. While `busy`, buttons that
   would be refused are disabled.
@@ -236,11 +268,26 @@ log ─────────────────────────�
 - A free-text command box so any command can be sent by hand.
 - After connecting, wait for `hello`; send `v` after about 3 s if it does not come.
 
+### Calibration (planned, not in the first version)
+
+- **Firmware:** a calibration mode for clean water. It runs the measurements, checks them
+  (for example: no saturation, readings repeatable, dark level sane) and stores the result as
+  the blank used by detection. The firmware decides whether a calibration passed.
+- **GUI:** a Calibrate button that opens a guided procedure: step by step instructions
+  ("fill the box with clean water", "close the lid", …), progress, and the firmware's
+  pass/fail result with its reasons. The GUI only guides and shows; the checks run on the ESP.
+- Protocol messages and commands for it are added to `docs/PROTOCOL.md` first.
+  The first version only has the plain blank commands (`z` / `Z`).
+
 ### Maybe later
 
 - "Record CSV" button that saves every received message with a PC timestamp, as test evidence.
   This is recording, not processing.
 - Small history plot per channel.
+
+### Not planned
+
+- Keyboard shortcuts (not needed for a bench test rig).
 
 ## 7. Milestones
 
@@ -253,6 +300,7 @@ log ─────────────────────────�
 | 4 | GUI on fake device | All widgets work with `--fake` |
 | 5 | GUI on real device | Buttons control the LEDs, bars follow the sensor, state stays in sync |
 | 6 | Detection | Blank + detection rule; spirulina, chlorella and clean water told apart in repeated bench tests (or the limits documented honestly if not) |
+| 6b | Calibration | Firmware calibration mode + guided calibration in the GUI |
 | 7 | Ready for the boat | `lib/bacteria_sensor/` builds for the Nano ESP32 with the boat's pins, without the bench layer |
 | 8 | Optional extras | CSV recording, history plot |
 

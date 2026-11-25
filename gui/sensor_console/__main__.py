@@ -1,15 +1,29 @@
-"""Entry point: python -m sensor_console [--fake]
+"""Entry point.
 
-Placeholder. The window, serial link and fake device are not written yet (docs/PLAN.md, section 6).
+    python -m sensor_console            real device (pick the port in the window)
+    python -m sensor_console --fake     simulated device, no hardware needed
+    python -m sensor_console --port COM5
 """
 
+import argparse
 import sys
+
+from PySide6.QtWidgets import QApplication
+
+from .main_window import MainWindow
 
 
 def main() -> int:
-    fake = "--fake" in sys.argv[1:]
-    print(f"sensor_console placeholder (fake={fake}). GUI not implemented yet.")
-    return 0
+    parser = argparse.ArgumentParser(prog="sensor_console", description="Bacteria sensor bench test console")
+    parser.add_argument("--fake", action="store_true", help="use the simulated device and connect at once")
+    parser.add_argument("--port", help="preselect this serial port, e.g. COM5 (does not connect)")
+    args, qt_args = parser.parse_known_args()
+
+    app = QApplication([sys.argv[0], *qt_args])
+    app.setStyle("Fusion")  # same look on Windows and macOS
+    window = MainWindow(start_fake=args.fake, port=args.port)
+    window.show()
+    return app.exec()
 
 
 if __name__ == "__main__":

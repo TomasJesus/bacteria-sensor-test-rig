@@ -2,18 +2,19 @@
 
 ## Commands (run in this folder)
 - Build: `pio run`. If `pio` is not on PATH it is at `%USERPROFILE%\.platformio\penv\Scripts\pio.exe`.
-- Unit tests (once the `native` env exists): `pio test -e native`.
+- Unit tests: `pio test -e native`. Needs gcc on PATH. On this PC: WinLibs GCC in
+  `%LOCALAPPDATA%\Programs\winlibs\mingw64\bin` (on the user PATH; a terminal opened before it
+  was added won't see it). Teammates need their own gcc (e.g. WinLibs or MSYS2).
 - Upload / monitor (`pio run -t upload`, `pio device monitor`): only when asked. They take the COM port.
 
-## Layout
-- Current `src/main.cpp` is the old hardware test sketch (text output, blocking test sequence).
-  It is being replaced by the layout below, not extended. See docs/PLAN.md section 5.
-- Target:
-  - `lib/bacteria_sensor/`: portable module, plain C (`bs_*.c/.h`). `bs_hw.h` is the hardware interface.
-  - `lib/bs_hw_arduino/`: implements `bs_hw.h` for each board. Pins in `board_pins.h`.
-  - `lib/bench_link/`: command line parser + JSON line writer. Bench only.
-  - `src/main.cpp`: bench app glue (setup/loop, LED cycle, stream timer).
-  - `test/`: Unity tests for the native env.
+## Layout (docs/PLAN.md section 5)
+- `lib/bacteria_sensor/`: PORTABLE module, plain C. `bs_sensor` (LEDs, readings, test sequence
+  state machine, blank), `bs_detect` (pure analysis + decision), `bs_types.h`, `bs_hw.h` (interface).
+- `lib/bs_hw_arduino/`: implements `bs_hw.h` with Arduino + Adafruit AS7341. Pins in `board_pins.h`.
+- `lib/bench_link/`: BENCH ONLY, plain C. `bl_parse` (command input), `bl_json` (line writer),
+  `bl_app` (protocol commands, busy rules, cycle, stream, auto test, state-change messages).
+- `src/main.cpp`: Arduino glue only (Serial ↔ `bl_app`).
+- `test/`: Unity tests for the native env. `test_bench/fake_hw.c` is a fake `bs_hw.h`.
 - `.pio/` holds build output and downloaded libraries (Adafruit AS7341 + BusIO). Never edit it.
 
 ## Rules

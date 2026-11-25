@@ -117,7 +117,7 @@ it sent.
 | `led` | Which bank was on during the reading |
 | `duty` | Brightness of that bank in percent (0 when `led` is `"off"`) |
 | `gain`, `fs` | Settings used for this reading |
-| `sat` | 10 values, `1` where that channel is saturated, else `0`. The GUI draws those bars red |
+| `sat` | 10 values, `1` where that channel is saturated, else `0`. The GUI marks those bars (outline + badge) |
 | `ch` | 10 raw counts in the order from section 2.2, each 0 to `fs` |
 
 The firmware decides what counts as saturated: at least every count ≥ `fs`, and it may also
@@ -206,13 +206,16 @@ other non-printable character with `?`. The GUI shows errors in the log and may 
 
 - The GUI sends every command as text ending in `\n`.
 - The firmware treats `\n` and `\r` as end of line. Empty lines are ignored silently.
-- **Single-letter commands run as soon as the character arrives**, if it is the first
-  character of a line. This keeps a plain serial monitor usable without pressing Enter.
-  After a single-letter command runs, the rest of the line up to the line end is ignored
-  silently, so the GUI's `b\n` runs `b` once and gives no error.
+- **Single-letter commands run as soon as the character arrives**, as long as nothing is
+  waiting in the line buffer. The letter is not stored. This keeps a plain serial monitor
+  usable without pressing Enter: typing `b` then `m` runs both. The GUI's `b\n` runs `b`, and
+  the `\n` then ends an empty line, which is ignored.
 - **Multi-character commands start with a letter that is not a single-letter command**
-  (currently only `p`). They run when the line ends.
-- Spaces are not allowed inside commands. A space at the start of a line is skipped.
+  (currently only `p`). That letter starts the line buffer, and everything up to the line end
+  is stored. They run when the line ends.
+- Any other character that arrives with an empty buffer also starts the buffer, so the line
+  ends up as `unknown_command`.
+- Spaces are not allowed inside commands. A space with an empty buffer is skipped.
 - Every accepted command is answered with a `state` message, or a `reading`, `test` or free text
   where stated. Refused or unknown commands are answered with one `error`.
 
@@ -301,6 +304,11 @@ answered with `error` `busy` and changes nothing.
 ```
 
 ## 6. Open points
+
+- **Calibration mode (planned, not in the first version).** A firmware mode for calibrating in
+  clean water, driven step by step from a guided procedure in the GUI. The messages and
+  commands will be added here before either side implements it. `z`/`Z` (blank) are the first
+  building block and may be folded into it.
 
 - Detection rule, thresholds and the final `why` fields: decided from spirulina, chlorella
   and clean-water tests.

@@ -7,9 +7,16 @@
 - List ports (does not open them): `.venv\Scripts\python -m serial.tools.list_ports -v`.
 
 ## Layout (package `sensor_console/`, see docs/PLAN.md section 6)
-- `__main__.py` entry point and `--fake` flag. Currently a placeholder.
-- Planned: `protocol.py` (constants from docs/PROTOCOL.md only), `serial_link.py`,
-  `fake_device.py`, `main_window.py`.
+- `__main__.py`: entry point, `--fake`, `--port`.
+- `protocol.py`: constants from docs/PROTOCOL.md (channels + bar colours, commands, banner colours).
+- `link.py`: `DeviceLink` base class (signals + shared line/JSON handling).
+- `serial_link.py`: real port, reader thread. `fake_device.py`: simulated firmware.
+- `channel_bars.py`: custom-painted bars. `main_window.py`: everything else in the window.
+
+## Checking without a screen
+- Run the window headless with `QT_QPA_PLATFORM=offscreen` (set `QT_QPA_FONTDIR=C:\Windows\Fonts`
+  or text renders as boxes), drive it with `QTimer.singleShot` steps and save `window.grab()` PNGs.
+  Keep such scripts in the scratchpad, not in the repo.
 
 ## Rules
 - All protocol names, channel names, wavelengths and command strings live in `protocol.py`.
