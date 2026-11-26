@@ -121,6 +121,11 @@ typedef struct {
        (fluorescence induction), so a rise in F8 that F3 does not show points to live cells. */
     int32_t  rise_blue[BS_NUM_CH];
     int32_t  rise_amber[BS_NUM_CH];
+    /* Largest minus smallest of the n samples of the blue / amber phase, per channel. A still
+       sample changes its reflected light (F3, F6) by a few percent at most; moving water,
+       bubbles or a shaken box change it by 15 % to over 100 % (bench log 26 Nov 2026). */
+    int32_t  spread_blue[BS_NUM_CH];
+    int32_t  spread_amber[BS_NUM_CH];
     uint32_t ms;
 } bs_measurement_t;
 
@@ -192,11 +197,10 @@ typedef enum {
     BS_REASON_NONE = 0,
     BS_REASON_SATURATED,       /* a channel saturated: numbers can't be trusted */
     BS_REASON_NEAR_THRESHOLD,  /* a value is within the margin of a threshold */
-    BS_REASON_PC_ONLY,         /* phycocyanin band (F7) up under amber, chlorophyll band (F8)
-                                  not: not the pattern of cells, could be a colour change */
     BS_REASON_NOT_CALIBRATED,  /* no clean-water calibration stored */
     BS_REASON_NO_CAL_POINT,    /* calibration has no usable point for this gain / duty */
     BS_REASON_LOW_REFLECTION,  /* the sample sends back too little LED light to judge ratios */
+    BS_REASON_MOVING,          /* the reflected light changed during a phase: water moving */
     BS_REASON_INCONSISTENT,    /* confirmation runs disagree */
     BS_REASON_FEW_VALID        /* too few confirmation runs gave a usable answer */
 } bs_det_reason_t;
@@ -206,9 +210,8 @@ typedef enum {
     BS_VOTE_CLEAR = 0,
     BS_VOTE_ALGAE,
     BS_VOTE_CYANO,
-    BS_VOTE_PC_ONLY,
-    BS_VOTE_NEAR,       /* too close to a threshold */
-    BS_VOTE_INVALID,    /* saturated, no calibration point, too little light: no answer */
+    BS_VOTE_NEAR,       /* too close to the cyanobacteria threshold */
+    BS_VOTE_INVALID,    /* saturated, no calibration point, too little light, moving: no answer */
     BS_NUM_VOTES
 } bs_vote_t;
 
@@ -217,18 +220,22 @@ typedef enum {
  * channel that sees the LED's own reflected light, compared with the same ratio in clean water.
  * Reflection, scatter, water level and LED drift change both channels together and cancel out;
  * fluorescence only raises the fluorescence channel. Each signal is a rise in percent:
- *   chl_blue   F8 / F3 under blue   chlorophyll excited by blue (strong in green algae)
- *   chl_amber  F8 / F6 under amber  chlorophyll excited through phycocyanin (cyanobacteria)
- *   pc_amber   F7 / F6 under amber  phycocyanin band
+ *   chl_amber  F8 / F6 under amber  chlorophyll excited through phycocyanin: THE cyanobacteria
+ *                                   signal, the only one that decides "cyano"
+ *   chl_blue   F8 / F3 under blue   chlorophyll excited by blue (green algae): "algae", for
+ *                                   information only
+ *   pc_amber   F7 / F6 under amber  phycocyanin band: reported, not used (it stops growing at
+ *                                   high concentration and moving water disturbs it)
  * Threshold of a signal: max(its *_min_pct, noise of that ratio at the calibration point).
  */
 typedef struct {
-    int32_t chl_blue_min_pct;
-    int32_t chl_amber_min_pct;
-    int32_t pc_amber_min_pct;
+    int32_t chl_amber_min_pct; /* cyanobacteria */
+    int32_t chl_blue_min_pct;  /* other algae (information) */
     int32_t k_sigma;       /* noise part of a threshold, in standard deviations (at least 1 count) */
     int32_t min_refl_pct;  /* sample must send back this % of the clean-water F3 / F6 light */
-    int32_t margin_pct;    /* +/- band (percent of a threshold) that gives "uncertain" */
+    int32_t margin_pct;    /* +/- band (percent of the chl_amber threshold) that gives "uncertain" */
+    int32_t moving_pct;    /* F3 or F6 spread within a phase above this % of its level ... */
+    int32_t moving_min_counts; /* ... and above this many counts: water moving, no answer */
     /* Confirmation sweep: when the first test is not "clear", the test is repeated at the
        user's gain with both LEDs at each of these duties (those with usable calibration). */
     uint8_t confirm_passes;                        /* 0 = no sweep */
@@ -253,11 +260,13 @@ typedef struct {
     bs_det_reason_t run_reason;
     /* Signals: rise of each ratio over clean water in percent (see bs_detect_cfg_t), and the
        thresholds used. All 0 unless used_cal. */
-    int32_t chl_blue,  chl_blue_min;
     int32_t chl_amber, chl_amber_min;
-    int32_t pc_amber,  pc_amber_min;
+    int32_t chl_blue,  chl_blue_min;
+    int32_t pc_amber;   /* reported only */
     int32_t refl_blue;  /* F3 under blue, percent of clean water (reflection / scatter) */
     int32_t refl_amber; /* F6 under amber, percent of clean water */
+    int32_t move_blue;  /* F3 spread within the blue phase, percent of its level */
+    int32_t move_amber; /* F6 spread within the amber phase, percent of its level */
     bool    used_cal;   /* a calibration point matched, so the signals above are valid */
     uint8_t attempt;    /* which run of this test (1 = first) */
     uint8_t votes[BS_NUM_VOTES]; /* runs of this test so far, by what they said */

@@ -10,7 +10,7 @@
 #define DUTY 50
 #define DUTY_STEP 4     /* 50 % */
 
-static bs_detect_cfg_t cfg;  /* defaults: chl_blue 40 %, chl_amber 50 %, pc_amber 40 % */
+static bs_detect_cfg_t cfg;  /* defaults: chl_amber 100 % (cyano), chl_blue 40 % (algae) */
 static bs_cal_cfg_t ccfg;
 static bs_cal_t cal;         /* every point usable, the clean-water blank below, no noise */
 
@@ -132,10 +132,10 @@ static void test_clear(void)
     TEST_ASSERT_EQUAL_INT32(0, d.chl_blue);
     TEST_ASSERT_EQUAL_INT32(0, d.chl_amber);
     TEST_ASSERT_EQUAL_INT32(0, d.pc_amber);
+    TEST_ASSERT_EQUAL_INT32(100, d.chl_amber_min);
     TEST_ASSERT_EQUAL_INT32(40, d.chl_blue_min);
-    TEST_ASSERT_EQUAL_INT32(50, d.chl_amber_min);
-    TEST_ASSERT_EQUAL_INT32(40, d.pc_amber_min);
     TEST_ASSERT_EQUAL_INT32(100, d.refl_blue);
+    TEST_ASSERT_EQUAL_INT32(0, d.move_blue);
     TEST_ASSERT_TRUE(d.used_cal);
 }
 
@@ -152,30 +152,35 @@ static void test_reflection_change_alone_is_clear(void)
     TEST_ASSERT_EQUAL_INT32(0, d.pc_amber);
 }
 
-static void test_cyano_needs_both_amber_bands(void)
+static void test_cyano_from_chl_amber_alone(void)
 {
     bs_detection_t d;
-    TEST_ASSERT_EQUAL(BS_DET_CYANO, decide(100, 0, 200, 150, &d));
+    TEST_ASSERT_EQUAL(BS_DET_CYANO, decide(100, 0, 200, 0, &d));   /* no phycocyanin band */
     TEST_ASSERT_EQUAL_INT32(200, d.chl_amber);
-    TEST_ASSERT_EQUAL_INT32(60, d.pc_amber);
+    TEST_ASSERT_EQUAL(BS_DET_CYANO, decide(100, 300, 200, 0, &d)); /* with green algae too */
+    TEST_ASSERT_EQUAL(BS_DET_CYANO, decide(100, 0, 200, 150, &d));
+    TEST_ASSERT_EQUAL_INT32(60, d.pc_amber);                       /* reported */
     /* a sample that also absorbs light (like phycocyanin does) is still found */
     TEST_ASSERT_EQUAL(BS_DET_CYANO, decide(70, 0, 200, 150, &d));
     TEST_ASSERT_TRUE(d.chl_amber > 200);
 }
 
-static void test_algae_from_chlorophyll_without_pc(void)
+static void test_other_algae_are_not_cyano(void)
 {
     bs_detection_t d;
     TEST_ASSERT_EQUAL(BS_DET_ALGAE, decide(100, 300, 0, 0, &d));  /* blue: +100 % */
     TEST_ASSERT_EQUAL_INT32(100, d.chl_blue);
-    TEST_ASSERT_EQUAL(BS_DET_ALGAE, decide(100, 0, 200, 0, &d));  /* amber chlorophyll only */
+    /* chlorella-like: strong under blue, some chl_amber (+60 %) */
+    TEST_ASSERT_EQUAL(BS_DET_ALGAE, decide(100, 300, 60, 0, &d));
+    /* chlorophyll under amber only, below the cyano threshold: no answer about algae needed */
+    TEST_ASSERT_EQUAL(BS_DET_CLEAR, decide(100, 0, 60, 0, &d));
 }
 
-static void test_pc_band_alone_is_uncertain(void)
+static void test_pc_band_alone_is_not_cyano(void)
 {
     bs_detection_t d;
-    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, decide(100, 0, 0, 200, &d));
-    TEST_ASSERT_EQUAL(BS_REASON_PC_ONLY, d.reason);
+    TEST_ASSERT_EQUAL(BS_DET_CLEAR, decide(100, 0, 0, 200, &d));
+    TEST_ASSERT_EQUAL_INT32(80, d.pc_amber);
 }
 
 static void test_low_reflection_is_uncertain(void)
@@ -185,6 +190,25 @@ static void test_low_reflection_is_uncertain(void)
     TEST_ASSERT_EQUAL(BS_REASON_LOW_REFLECTION, d.reason);
     TEST_ASSERT_EQUAL_INT32(20, d.refl_blue);
     TEST_ASSERT_FALSE(bs_needs_confirm(&d)); /* other light levels do not change that */
+}
+
+static void test_moving_water_is_uncertain(void)
+{
+    bs_measurement_t m;
+    bs_detection_t d;
+    make(&m, 100, 0, 200, 0);
+    m.spread_amber[BS_CH_F6] = 1000;  /* F6 changed by 20 % during the amber phase */
+    bs_detect(&m, &cfg, &cal, &d);
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, d.state);
+    TEST_ASSERT_EQUAL(BS_REASON_MOVING, d.reason);
+    TEST_ASSERT_EQUAL_INT32(20, d.move_amber);
+    TEST_ASSERT_TRUE(bs_needs_confirm(&d)); /* the water may be still in the next runs */
+    TEST_ASSERT_EQUAL(BS_VOTE_INVALID, bs_vote_of(&d));
+
+    m.spread_amber[BS_CH_F6] = 400;   /* 8 %: a still sample can do that */
+    m.spread_blue[BS_CH_F3]  = 4;     /* tiny counts never count as moving */
+    bs_detect(&m, &cfg, &cal, &d);
+    TEST_ASSERT_EQUAL(BS_DET_CYANO, d.state);
 }
 
 static void test_saturation_is_uncertain(void)
@@ -198,15 +222,16 @@ static void test_saturation_is_uncertain(void)
     TEST_ASSERT_EQUAL(BS_REASON_SATURATED, d.reason);
 }
 
-static void test_near_threshold_only_when_it_changes_the_answer(void)
+static void test_near_threshold_only_for_cyano(void)
 {
     bs_detection_t d;
-    /* chl_blue +41 %, threshold 40: algae or clear, too close to call */
-    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, decide(100, 123, 0, 0, &d));
-    TEST_ASSERT_EQUAL_INT32(41, d.chl_blue);
+    /* chl_amber +105 %, threshold 100: too close to call */
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, decide(100, 0, 105, 0, &d));
+    TEST_ASSERT_EQUAL_INT32(105, d.chl_amber);
     TEST_ASSERT_EQUAL(BS_REASON_NEAR_THRESHOLD, d.reason);
-    /* the same chl_blue in a clear cyano sample: cyano either way */
-    TEST_ASSERT_EQUAL(BS_DET_CYANO, decide(100, 123, 200, 150, &d));
+    /* chl_blue +41 %, threshold 40: only information about other algae, no "near" */
+    TEST_ASSERT_EQUAL(BS_DET_ALGAE, decide(100, 123, 0, 0, &d));
+    TEST_ASSERT_EQUAL_INT32(41, d.chl_blue);
 }
 
 static void test_not_calibrated(void)
@@ -240,11 +265,10 @@ static void test_no_cal_point(void)
 static void test_noisy_point_raises_its_threshold(void)
 {
     bs_detection_t d;
-    cal.amber[GAIN][DUTY_STEP].sd[BS_CH_F8] = 20; /* F8 under amber: 100 +/- 20 in clean water */
-    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, decide(100, 0, 80, 150, &d));
-    TEST_ASSERT_EQUAL_INT32(101, d.chl_amber_min);
-    TEST_ASSERT_EQUAL_INT32(80, d.chl_amber);
-    TEST_ASSERT_EQUAL(BS_REASON_PC_ONLY, d.reason); /* +80 % is within that noise */
+    cal.amber[GAIN][DUTY_STEP].sd[BS_CH_F8] = 40; /* F8 under amber: 100 +/- 40 in clean water */
+    TEST_ASSERT_EQUAL(BS_DET_CLEAR, decide(100, 0, 150, 0, &d));
+    TEST_ASSERT_EQUAL_INT32(201, d.chl_amber_min);  /* 5 x 100 x (40/100 + 1/5000) = 200.1 */
+    TEST_ASSERT_EQUAL_INT32(150, d.chl_amber);      /* within that noise */
 }
 
 static void test_cal_measurement_has_no_net(void)
@@ -262,33 +286,50 @@ static void test_cal_measurement_has_no_net(void)
    calibration stored before that session (another fill / setup), "new" the one made on the
    clean water of that session. With the count-based rule the aluminium sheet and the dry
    powder came out "cyano", the old-fill water "amber only" and spirulina "inconsistent". */
+#define G64  7
 #define G128 8
 
-static void real_point(bs_cal_t *c, bs_led_t led, uint8_t duty, const int16_t blank[BS_NUM_CH],
-                       const uint16_t sd[BS_NUM_CH])
+static void real_point_g(bs_cal_t *c, bs_led_t led, uint8_t gain, uint8_t duty,
+                         const int16_t blank[BS_NUM_CH], const uint16_t sd[BS_NUM_CH])
 {
-    bs_cal_point_t *p = (led == BS_LED_BLUE) ? &c->blue[G128][duty / 10 - 1]
-                                             : &c->amber[G128][duty / 10 - 1];
+    bs_cal_point_t *p = (led == BS_LED_BLUE) ? &c->blue[gain][duty / 10 - 1]
+                                             : &c->amber[gain][duty / 10 - 1];
     p->status = BS_CALPT_OK;
     memcpy(p->mean, blank, sizeof(p->mean));
     memcpy(p->sd, sd, sizeof(p->sd));
 }
 
-static bs_det_state_t real_test(const bs_cal_t *c, uint8_t duty, const uint16_t diff_b[BS_NUM_CH],
-                                const uint16_t diff_a[BS_NUM_CH], bs_detection_t *d)
+static void real_point(bs_cal_t *c, bs_led_t led, uint8_t duty, const int16_t blank[BS_NUM_CH],
+                       const uint16_t sd[BS_NUM_CH])
+{
+    real_point_g(c, led, G128, duty, blank, sd);
+}
+
+/* spread_f3 / spread_f6: how much F3 / F6 changed within the phase (at least |rise| of the log). */
+static bs_det_state_t real_test_g(const bs_cal_t *c, uint8_t gain, uint8_t duty,
+                                  const uint16_t diff_b[BS_NUM_CH], const uint16_t diff_a[BS_NUM_CH],
+                                  int32_t spread_f3, int32_t spread_f6, bs_detection_t *d)
 {
     bs_measurement_t m;
     memset(&m, 0, sizeof(m));
     m.kind = BS_SEQ_SAMPLE;
     m.attempt = 1;
-    m.gain_index = G128;
+    m.gain_index = gain;
     m.duty_blue = m.duty_amber = duty;
     m.fs = FS;
     memcpy(m.raw[BS_PHASE_BLUE], diff_b, sizeof(m.raw[0]));   /* dark phases were 0 */
     memcpy(m.raw[BS_PHASE_AMBER], diff_a, sizeof(m.raw[0]));
+    m.spread_blue[BS_CH_F3]  = spread_f3;
+    m.spread_amber[BS_CH_F6] = spread_f6;
     bs_compute_diffs(&m, c);
     bs_detect(&m, &cfg, c, d);
     return d->state;
+}
+
+static bs_det_state_t real_test(const bs_cal_t *c, uint8_t duty, const uint16_t diff_b[BS_NUM_CH],
+                                const uint16_t diff_a[BS_NUM_CH], bs_detection_t *d)
+{
+    return real_test_g(c, G128, duty, diff_b, diff_a, 0, 0, d);
 }
 
 static void test_bench_log_25_nov_2026(void)
@@ -337,13 +378,78 @@ static void test_bench_log_25_nov_2026(void)
     TEST_ASSERT_EQUAL(BS_DET_CLEAR, real_test(&old_cal, 100, dry_b, dry_a, &d));
     TEST_ASSERT_EQUAL(BS_DET_CLEAR, real_test(&new_cal, 100, water_d_b, water_d_a, &d));
 
-    /* spirulina in water: cyanobacteria, from the amber bands */
+    /* spirulina in water: cyanobacteria, from chl_amber */
     TEST_ASSERT_EQUAL(BS_DET_CYANO, real_test(&new_cal, 100, sp_hi_b, sp_hi_a, &d));
     TEST_ASSERT_TRUE(d.chl_amber > 500);
     TEST_ASSERT_TRUE(d.chl_blue < d.chl_blue_min); /* blue barely excites cyanobacteria */
     TEST_ASSERT_EQUAL(BS_DET_CYANO, real_test(&new_cal, 100, sp_lo_b, sp_lo_a, &d));
     TEST_ASSERT_TRUE(d.chl_amber > 150);
     TEST_ASSERT_TRUE(d.refl_amber < 90);           /* it also absorbs amber */
+}
+
+/* gui/logs/log_261126_133419.txt, log_261126_220820.txt and log_261126_233237.txt, all with the
+   calibration made at 13:35 on 26 Nov. With the protocol 5 rule (cyano needed pc_amber too) the
+   dense spirulina was "near threshold" and the spirulina + chlorella mix "algae". */
+static void test_bench_logs_26_nov_2026(void)
+{
+    static const int16_t b64[BS_NUM_CH]  = {39, 848, 983, 81, 36, 28, 48, 56, 1192, 24};
+    static const int16_t a64[BS_NUM_CH]  = {23, 20, 46, 21, 596, 1454, 93, 27, 609, 47};
+    static const int16_t b128[BS_NUM_CH] = {77, 1684, 1948, 161, 72, 57, 94, 112, 2349, 48};
+    static const int16_t a128[BS_NUM_CH] = {45, 40, 91, 42, 1183, 2896, 184, 53, 1197, 92};
+    static const uint16_t sd_b64[BS_NUM_CH]  = {0, 1, 1, 0, 0, 0, 0, 0, 1, 0};
+    static const uint16_t sd_a64[BS_NUM_CH]  = {0, 0, 0, 0, 1, 1, 0, 0, 1, 0};
+    static const uint16_t sd_b128[BS_NUM_CH] = {0, 2, 2, 0, 0, 0, 0, 0, 2, 0};
+    static const uint16_t sd_a128[BS_NUM_CH] = {0, 0, 0, 0, 1, 2, 0, 0, 1, 0};
+
+    /* 128x, 100 % */
+    static const uint16_t clean_b[BS_NUM_CH] = {69, 1591, 1600, 127, 60, 49, 83, 99, 2085, 35};
+    static const uint16_t clean_a[BS_NUM_CH] = {43, 38, 90, 41, 1211, 2731, 147, 50, 1284, 96};
+    static const uint16_t chlo_b[BS_NUM_CH]  = {51, 1240, 1276, 109, 52, 40, 78, 133, 1871, 38};
+    static const uint16_t chlo_a[BS_NUM_CH]  = {38, 33, 77, 36, 1000, 2331, 145, 62, 1116, 86};
+    static const uint16_t dense_b[BS_NUM_CH] = {47, 1299, 1337, 103, 49, 38, 72, 92, 1773, 33};
+    static const uint16_t dense_a[BS_NUM_CH] = {45, 40, 87, 44, 1127, 2544, 229, 180, 1327, 105};
+    static const uint16_t mixh_b[BS_NUM_CH]  = {63, 1321, 1378, 119, 55, 45, 82, 125, 1892, 41};
+    static const uint16_t mixh_a[BS_NUM_CH]  = {41, 38, 81, 39, 1020, 2304, 195, 143, 1186, 98};
+    static const uint16_t mixl_b[BS_NUM_CH]  = {55, 1127, 1181, 100, 46, 39, 66, 87, 1589, 31};
+    static const uint16_t mixl_a[BS_NUM_CH]  = {35, 31, 70, 34, 902, 2038, 189, 121, 1082, 82};
+    static const uint16_t shake_b[BS_NUM_CH] = {51, 811, 908, 94, 29, 24, 40, 30, 1019, 24};
+    static const uint16_t shake_a[BS_NUM_CH] = {36, 23, 52, 45, 734, 2813, 455, 46, 1102, 89};
+    /* 64x, 100 % */
+    static const uint16_t trace_b[BS_NUM_CH] = {24, 588, 673, 55, 26, 19, 38, 51, 949, 18};
+    static const uint16_t trace_a[BS_NUM_CH] = {16, 14, 32, 15, 401, 991, 70, 22, 404, 31};
+    static const uint16_t milk_b[BS_NUM_CH]  = {103, 3563, 2871, 173, 101, 84, 132, 195, 3586, 50};
+    static const uint16_t milk_a[BS_NUM_CH]  = {60, 50, 120, 56, 1643, 3634, 164, 68, 1867, 143};
+
+    static bs_cal_t c;
+    bs_detection_t d;
+
+    memset(&c, 0, sizeof(c));
+    c.valid = true;
+    c.fs = FS;
+    real_point_g(&c, BS_LED_BLUE, G64, 100, b64, sd_b64);
+    real_point_g(&c, BS_LED_AMBER, G64, 100, a64, sd_a64);
+    real_point_g(&c, BS_LED_BLUE, G128, 100, b128, sd_b128);
+    real_point_g(&c, BS_LED_AMBER, G128, 100, a128, sd_a128);
+
+    /* no cyanobacteria */
+    TEST_ASSERT_EQUAL(BS_DET_CLEAR, real_test_g(&c, G128, 100, clean_b, clean_a, 8, 16, &d));
+    TEST_ASSERT_EQUAL(BS_DET_ALGAE, real_test_g(&c, G128, 100, chlo_b, chlo_a, 9, 36, &d));
+    TEST_ASSERT_TRUE(d.chl_amber > 30 && d.chl_amber < 60);   /* amber excites chlorella a bit */
+    TEST_ASSERT_EQUAL(BS_DET_CLEAR, real_test_g(&c, G64, 100, trace_b, trace_a, 1, 18, &d));
+    TEST_ASSERT_EQUAL(BS_DET_CLEAR, real_test_g(&c, G64, 100, milk_b, milk_a, 10, 18, &d));
+    TEST_ASSERT_TRUE(d.refl_blue > 250);                      /* milky water: 3x the light */
+
+    /* cyanobacteria: dense spirulina and the spirulina + chlorella mixes */
+    TEST_ASSERT_EQUAL(BS_DET_CYANO, real_test_g(&c, G128, 100, dense_b, dense_a, 6, 51, &d));
+    TEST_ASSERT_TRUE(d.pc_amber < 50);                        /* the band that held it back */
+    TEST_ASSERT_EQUAL(BS_DET_CYANO, real_test_g(&c, G128, 100, mixh_b, mixh_a, 3, 10, &d));
+    TEST_ASSERT_TRUE(d.chl_blue > d.chl_blue_min);            /* the chlorella shows too */
+    TEST_ASSERT_EQUAL(BS_DET_CYANO, real_test_g(&c, G128, 100, mixl_b, mixl_a, 1, 12, &d));
+
+    /* shaken clean water: F3 changed by 294 counts within the blue phase */
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, real_test_g(&c, G128, 100, shake_b, shake_a, 294, 406, &d));
+    TEST_ASSERT_EQUAL(BS_REASON_MOVING, d.reason);
+    TEST_ASSERT_TRUE(d.chl_amber < 50);                       /* never looks like cyanobacteria */
 }
 
 /* ------------------------------------------------------------------ one grid point */
@@ -491,7 +597,7 @@ static void test_summary(void)
 
 /* ------------------------------------------------------------------ confirmation */
 
-static bs_det_state_t verdict(int clear, int algae, int cyano, int pc_only, int near, int invalid,
+static bs_det_state_t verdict(int clear, int algae, int cyano, int near, int invalid,
                               bs_det_reason_t *reason)
 {
     uint8_t v[BS_NUM_VOTES] = {0};
@@ -499,7 +605,6 @@ static bs_det_state_t verdict(int clear, int algae, int cyano, int pc_only, int 
     v[BS_VOTE_CLEAR] = (uint8_t)clear;
     v[BS_VOTE_ALGAE] = (uint8_t)algae;
     v[BS_VOTE_CYANO] = (uint8_t)cyano;
-    v[BS_VOTE_PC_ONLY] = (uint8_t)pc_only;
     v[BS_VOTE_NEAR] = (uint8_t)near;
     v[BS_VOTE_INVALID] = (uint8_t)invalid;
     bs_confirm_verdict(v, &cfg, &st, reason);
@@ -509,18 +614,18 @@ static bs_det_state_t verdict(int clear, int algae, int cyano, int pc_only, int 
 static void test_verdict(void)
 {
     bs_det_reason_t r;
-    TEST_ASSERT_EQUAL(BS_DET_CYANO, verdict(0, 2, 11, 0, 0, 0, &r));
-    TEST_ASSERT_EQUAL(BS_DET_ALGAE, verdict(1, 9, 0, 0, 0, 3, &r)); /* 9 of 10 answers */
-    TEST_ASSERT_EQUAL(BS_DET_CLEAR, verdict(12, 0, 0, 0, 0, 1, &r));
-    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(0, 0, 0, 10, 3, 0, &r));
-    TEST_ASSERT_EQUAL(BS_REASON_PC_ONLY, r);
-    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(0, 0, 6, 7, 0, 0, &r)); /* 7 of 13 < 67 % */
+    TEST_ASSERT_EQUAL(BS_DET_CYANO, verdict(0, 2, 11, 0, 0, &r));
+    TEST_ASSERT_EQUAL(BS_DET_ALGAE, verdict(1, 9, 0, 0, 3, &r)); /* 10 of 10 answers: no cyano */
+    TEST_ASSERT_EQUAL(BS_DET_CLEAR, verdict(12, 0, 0, 0, 1, &r));
+    /* clear and algae both mean "no cyanobacteria": they agree */
+    TEST_ASSERT_EQUAL(BS_DET_CLEAR, verdict(5, 4, 0, 0, 0, &r));
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(3, 4, 6, 0, 0, &r)); /* 7 of 13 < 67 % */
     TEST_ASSERT_EQUAL(BS_REASON_INCONSISTENT, r);
-    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(0, 0, 4, 0, 0, 9, &r)); /* 4 of 13 answered */
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(0, 0, 4, 0, 9, &r)); /* 4 of 13 answered */
     TEST_ASSERT_EQUAL(BS_REASON_FEW_VALID, r);
-    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(1, 0, 1, 0, 9, 0, &r));
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(1, 0, 1, 9, 0, &r));
     TEST_ASSERT_EQUAL(BS_REASON_NEAR_THRESHOLD, r);
-    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(0, 0, 0, 0, 0, 0, &r));
+    TEST_ASSERT_EQUAL(BS_DET_UNCERTAIN, verdict(0, 0, 0, 0, 0, &r));
     TEST_ASSERT_EQUAL(BS_REASON_FEW_VALID, r);
 }
 
@@ -530,14 +635,15 @@ static void test_votes_and_confirm_trigger(void)
     decide(100, 0, 0, 0, &d);
     TEST_ASSERT_EQUAL(BS_VOTE_CLEAR, bs_vote_of(&d));
     TEST_ASSERT_FALSE(bs_needs_confirm(&d));
-    decide(100, 0, 0, 200, &d);
-    TEST_ASSERT_EQUAL(BS_VOTE_PC_ONLY, bs_vote_of(&d));
-    TEST_ASSERT_TRUE(bs_needs_confirm(&d));
-    decide(100, 0, 200, 150, &d);
+    decide(100, 300, 0, 0, &d);
+    TEST_ASSERT_EQUAL(BS_VOTE_ALGAE, bs_vote_of(&d));
+    TEST_ASSERT_FALSE(bs_needs_confirm(&d)); /* no cyanobacteria signal: nothing to confirm */
+    decide(100, 0, 200, 0, &d);
     TEST_ASSERT_EQUAL(BS_VOTE_CYANO, bs_vote_of(&d));
     TEST_ASSERT_TRUE(bs_needs_confirm(&d));
-    decide(100, 123, 0, 0, &d); /* near the chl_blue threshold */
+    decide(100, 0, 105, 0, &d); /* near the chl_amber threshold */
     TEST_ASSERT_EQUAL(BS_VOTE_NEAR, bs_vote_of(&d));
+    TEST_ASSERT_TRUE(bs_needs_confirm(&d));
     decide(20, 0, 0, 0, &d);    /* low reflection: no answer */
     TEST_ASSERT_EQUAL(BS_VOTE_INVALID, bs_vote_of(&d));
     cal.valid = false;
@@ -554,16 +660,18 @@ int main(void)
     RUN_TEST(test_ratio_threshold);
     RUN_TEST(test_clear);
     RUN_TEST(test_reflection_change_alone_is_clear);
-    RUN_TEST(test_cyano_needs_both_amber_bands);
-    RUN_TEST(test_algae_from_chlorophyll_without_pc);
-    RUN_TEST(test_pc_band_alone_is_uncertain);
+    RUN_TEST(test_cyano_from_chl_amber_alone);
+    RUN_TEST(test_other_algae_are_not_cyano);
+    RUN_TEST(test_pc_band_alone_is_not_cyano);
     RUN_TEST(test_low_reflection_is_uncertain);
+    RUN_TEST(test_moving_water_is_uncertain);
     RUN_TEST(test_saturation_is_uncertain);
-    RUN_TEST(test_near_threshold_only_when_it_changes_the_answer);
+    RUN_TEST(test_near_threshold_only_for_cyano);
     RUN_TEST(test_not_calibrated);
     RUN_TEST(test_no_cal_point);
     RUN_TEST(test_noisy_point_raises_its_threshold);
     RUN_TEST(test_bench_log_25_nov_2026);
+    RUN_TEST(test_bench_logs_26_nov_2026);
     RUN_TEST(test_cal_measurement_has_no_net);
     RUN_TEST(test_point_mean_and_sd);
     RUN_TEST(test_point_statuses);

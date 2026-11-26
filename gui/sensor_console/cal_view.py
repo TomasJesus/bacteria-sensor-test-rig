@@ -61,7 +61,7 @@ class CalibrationView(QWidget):
             bl = QVBoxLayout(box)
             bl.setContentsMargins(0, 0, 0, 0)
             title = QLabel(f"<b>{led.capitalize()} LED</b> (cell: threshold in %, "
-                           f"{'chl_blue = F8/F3' if led == 'blue' else 'chl_amber = F8/F6'})")
+                           f"{'chl_blue = F8/F3, other algae' if led == 'blue' else 'chl_amber = F8/F6, cyanobacteria'})")
             bl.addWidget(title)
             grid = QTableWidget(len(self.gains), len(self.duties))
             grid.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)

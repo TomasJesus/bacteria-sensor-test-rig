@@ -1,13 +1,16 @@
 # Serial protocol: bacteria sensor firmware ↔ bench test console
 
-> **Status: protocol version 5.** Both sides implement it. Version 2 replaced the single-sequence
+> **Status: protocol version 6.** Both sides implement it. Version 2 replaced the single-sequence
 > blank with a calibration. Version 3 made the calibration cover every gain and duty step
 > (`calpt` message, new `cal` summary, `k` command). Version 4 replaced the amber-only retest
 > with a confirmation sweep at other settings (`confirm` state, `run`/`runs`/`pass`, `votes`),
 > added `rise_blue`/`rise_amber` to `test` and raised the line limit to 1536 bytes. Version 5
 > made detection use channel ratios (new `why` fields, `calpt` `min` became `min_pct`), made the
 > sweep change only the LED duty, renamed the vote / reason `amber_only` to `pc_only`, added
-> the reason `low_reflection` and counts readings from 75 % of `fs` as saturated.
+> the reason `low_reflection` and counts readings from 75 % of `fs` as saturated. Version 6
+> decides `cyano` from `chl_amber` alone (`pc_amber_min` removed, `pc_only` vote / reason
+> removed), added `spread_blue`/`spread_amber` to `test`, `move_blue`/`move_amber` to `detect`
+> and the reason `moving`, and counts `clear` and `algae` votes together as "no cyanobacteria".
 > Rules for changes:
 > 1. Edit this file first, then update the firmware and the GUI.
 > 2. If an older GUI or firmware would misread the new version, increase `proto` in `hello`.
@@ -61,7 +64,7 @@ The "typical role" column is background for people reading the data. The GUI doe
 ### 2.3 `hello`: sent at boot and on `v`
 
 ```json
-{"t":"hello","fw":"sensor-test","fw_ver":"0.6.0","proto":5,"board":"d1_mini"}
+{"t":"hello","fw":"sensor-test","fw_ver":"0.7.0","proto":6,"board":"d1_mini"}
 ```
 
 | Field | Meaning |
@@ -168,18 +171,21 @@ run (`z`). An aborted sequence sends no `test`.
 | `dark1`, `blue`, `dark2`, `amber` | Raw counts per phase |
 | `diff_blue`, `diff_amber` | `blue - dark1` and `amber - dark2`, signed |
 | `net_blue`, `net_amber` | Only for `"sample"` when the calibration has usable points for this sequence's settings: the diff minus the calibration's mean diff, signed. Diagnostic only: the decision uses ratios (section 2.7) |
-| `rise_blue`, `rise_amber` | Only for `"sample"`: last minus first of the `n` samples of the blue / amber phase, per channel, signed. Reflected or scattered light stays flat; the fluorescence of live cells changes in the first second of light (fluorescence induction), so a rise in F8 that F3 does not show points to live cells. Diagnostic only, not used by the rule yet |
+| `rise_blue`, `rise_amber` | Only for `"sample"`: last minus first of the `n` samples of the blue / amber phase, per channel, signed. Reflected or scattered light stays flat; the fluorescence of live cells changes in the first second of light (fluorescence induction), so a rise in F8 that F3 does not show points to live cells. Diagnostic only, not used by the rule |
+| `spread_blue`, `spread_amber` | Only for `"sample"`: largest minus smallest of the `n` samples of the blue / amber phase, per channel. A still sample changes its reflected light (F3, F6) by a few percent; moving water or bubbles by 15 % to over 100 %. Used for the `moving` check (section 2.7) |
 
 All the numbers are worked out by the firmware. The GUI only shows them.
 
 ### 2.7 `detect`: the firmware's detection decision
 
+The aim is to find **cyanobacteria**. Other algae are reported for information only.
+
 ```json
 {"t":"detect","test_seq":19,"state":"cyano","label":"Cyanobacteria likely",
- "why":{"chl_blue":17,"chl_blue_min":40,"chl_amber":610,"chl_amber_min":50,"pc_amber":170,
- "pc_amber_min":40,"refl_blue":106,"refl_amber":85,"cal":true,"run":9,"runs":9,"pass":2,
- "gain":"128x","duty_blue":30,"duty_amber":30,"run_state":"cyano"},
- "votes":{"clear":0,"algae":0,"cyano":9,"pc_only":0,"near":0,"invalid":0}}
+ "why":{"chl_amber":231,"chl_amber_min":100,"chl_blue":58,"chl_blue_min":40,"pc_amber":34,
+ "refl_blue":70,"refl_amber":80,"move_blue":0,"move_amber":2,"cal":true,"run":9,"runs":9,
+ "pass":2,"gain":"128x","duty_blue":30,"duty_amber":30,"run_state":"cyano"},
+ "votes":{"clear":0,"algae":0,"cyano":9,"near":0,"invalid":0}}
 ```
 
 | Field | Meaning |
@@ -187,41 +193,44 @@ All the numbers are worked out by the firmware. The GUI only shows them.
 | `test_seq` | `seq` of the `test` message this decision is based on |
 | `state` | `"clear"`, `"algae"`, `"cyano"`, `"confirm"` or `"uncertain"` (see below) |
 | `label` | Short text the GUI shows in the banner |
-| `why` | Optional object of name → number, boolean or string. The GUI shows these as text and does not interpret them. Currently: the signals and thresholds of this run (below, only when `cal` is `true`), `run`/`runs`/`pass` and the settings of this run, `run_state` (+ `run_reason`) = what this run alone said, `reason` = why the reported `state` is uncertain |
-| `votes` | How many runs of this test so far said `clear`, `algae`, `cyano`, `pc_only`, `near` (too close to a threshold) or `invalid` (saturated, no calibration point, low reflection). Sample tests only |
+| `why` | Optional object of name → number, boolean or string. The GUI shows these as text and does not interpret them. Currently: the signals of this run (below, only when `cal` is `true`), `run`/`runs`/`pass` and the settings of this run, `run_state` (+ `run_reason`) = what this run alone said, `reason` = why the reported `state` is uncertain |
+| `votes` | How many runs of this test so far said `clear`, `algae`, `cyano`, `near` (too close to the cyanobacteria threshold) or `invalid` (saturated, no calibration point, low reflection, moving). Sample tests only |
 
 **Signals.** Each signal is a fluorescence channel divided by the channel that sees the LED's
 own reflected light, as a rise in percent over the same ratio in clean water at the same
 calibration point. Reflection, scatter, water level, gain and duty change both channels
 together and cancel; fluorescence only raises the fluorescence channel.
 
-| `why` field | Ratio | What it shows |
+| `why` field | Ratio | Use |
 |---|---|---|
-| `chl_blue` | F8 / F3 under blue | Chlorophyll excited by blue (strong in green algae, weak in cyanobacteria) |
-| `chl_amber` | F8 / F6 under amber | Chlorophyll excited through phycocyanin (cyanobacteria) |
-| `pc_amber` | F7 / F6 under amber | Phycocyanin band |
-| `*_min` | | Threshold of that signal in percent: a configured minimum, or more where the clean-water ratio is noisy (few counts) |
+| `chl_amber` | F8 / F6 under amber | Chlorophyll excited through phycocyanin. **The only signal that decides `cyano`** |
+| `chl_blue` | F8 / F3 under blue | Chlorophyll excited by blue, strong in green algae. Gives `algae` (information only) |
+| `pc_amber` | F7 / F6 under amber | Phycocyanin band. Reported only: it stops growing at high concentration and jumps with moving water |
+| `chl_amber_min`, `chl_blue_min` | | Threshold in percent: a configured minimum (100 / 40), or more where the clean-water ratio is noisy (few counts) |
 | `refl_blue`, `refl_amber` | F3, F6 | Light the sample sends back, percent of clean water. Below 25 %: `uncertain`/`low_reflection` |
+| `move_blue`, `move_amber` | F3, F6 | `spread` of that channel within the phase, percent of its level. Above 15 %: `uncertain`/`moving` |
 
 | `state` | Meaning |
 |---|---|
-| `clear` | No signal above its threshold |
-| `algae` | Chlorophyll (`chl_blue` or `chl_amber`) without the phycocyanin band: algae, but not clearly cyanobacteria |
-| `cyano` | `chl_amber` **and** `pc_amber` above their thresholds: cyanobacteria likely |
-| `confirm` | **Not a final answer.** The first test saw something (anything but `clear`), so the firmware repeats the test at other LED duties by itself (the confirmation sweep below). More `test` + `detect` pairs follow |
-| `uncertain` | Saturation, not calibrated, no usable calibration point, too little light back (`low_reflection`), phycocyanin band only (`pc_only`), a signal so close to its threshold that the answer would change (`near_threshold`), the runs disagree (`inconsistent`) or too few runs gave an answer (`few_valid`). `why.reason` says which |
+| `cyano` | `chl_amber` above its threshold: cyanobacteria likely, whatever else is in the water |
+| `algae` | No cyanobacteria signal; `chl_blue` above its threshold (other algae, information only) |
+| `clear` | No cyanobacteria signal and no other algae signal |
+| `confirm` | **Not a final answer.** The first test said `cyano` or `uncertain`, so the firmware repeats the test at other LED duties by itself (the confirmation sweep below). More `test` + `detect` pairs follow |
+| `uncertain` | Saturation, not calibrated, no usable calibration point, too little light back (`low_reflection`), water moving during the test (`moving`), `chl_amber` within 10 % of its threshold (`near_threshold`), the runs disagree (`inconsistent`) or too few runs gave an answer (`few_valid`). `why.reason` says which |
 
-**Confirmation sweep.** If the first test (at the user's settings) is not `clear` and a
-calibration is stored, the firmware tests the same sample again **at the same gain** with both
-LEDs at 30, 50, 70 and 100 % duty (those with usable calibration points at that gain). Only the
-LED power changes: gain scales the readings the same way, but more light is a real change for
-the sample. A second pass runs the same duties in reverse order, so a sample that changes over
-time (light history, settling) shows up as a difference between the passes. Every run gives a
-`test` and a `detect` with state `confirm`, except the last, whose `detect` carries the final
-answer from the votes of all runs (first test included): at least 50 % of the runs must give an
-answer (not `invalid`) and at least 67 % of those must agree, otherwise `uncertain`. There is no
-sweep after `not_calibrated` or `low_reflection`. A whole test with sweep takes 9 sequences,
-roughly 17 s.
+**Confirmation sweep.** If the first test (at the user's settings) says `cyano` or `uncertain`
+and a calibration is stored, the firmware tests the same sample again **at the same gain** with
+both LEDs at 30, 50, 70 and 100 % duty (those with usable calibration points at that gain).
+Only the LED power changes: gain scales the readings the same way, but more light is a real
+change for the sample. A second pass runs the same duties in reverse order, so a sample that
+changes over time (light history, settling) shows up as a difference between the passes. Every
+run gives a `test` and a `detect` with state `confirm`, except the last, whose `detect` carries
+the final answer from the votes of all runs (first test included). The question is
+cyanobacteria or not, so `clear` and `algae` votes count together: at least 50 % of the runs
+must give an answer (not `invalid`) and at least 67 % of those must agree (cyano, no
+cyanobacteria, or near), otherwise `uncertain`. No-cyanobacteria answers are reported as
+`algae` if more runs said `algae` than `clear`. There is no sweep after `clear`, `algae`,
+`not_calibrated` or `low_reflection`. A whole test with sweep takes 9 sequences, roughly 17 s.
 
 Detection is only ever based on complete sample test sequences (dark and both LEDs).
 Single and stream readings never produce a `detect`. The firmware sends exactly one `detect`
@@ -396,7 +405,7 @@ answered with `error` `busy` and changes nothing.
 ```
 → (GUI opens port, board resets)
 ← ets Jan  8 2013,rst cause:2, boot mode:(3,6)          (boot noise, goes to log)
-← {"t":"hello","fw":"sensor-test","fw_ver":"0.6.0","proto":5,"board":"d1_mini"}
+← {"t":"hello","fw":"sensor-test","fw_ver":"0.7.0","proto":6,"board":"d1_mini"}
 ← {"t":"state","led":"off","duty":{"blue":50,"amber":50},"cycle":false,"stream":false,"stream_ms":200,"busy":false,"auto":false,"auto_ms":5000,"calibrating":false,"cal":false,"cal_match":false,"gain":"64x","atime":29,"astep":599,"fs":18000,"sensor_ok":true}
 → b
 ← {"t":"state","led":"blue",...}
@@ -432,9 +441,9 @@ answered with `error` `busy` and changes nothing.
   firmware messages.
 - **Confirmation sweep settings** (duties, passes, vote limits): first guesses, to be tuned
   from the bench logs.
-- Detection thresholds (percent per ratio) come from one session with spirulina, clean water,
-  an aluminium sheet and dry powder. Chlorella, a blue dye (absorbs like phycocyanin, does not
-  fluoresce) and a scattering sample (a drop of milk) are still to be tested.
+- Detection thresholds (percent per ratio) come from four bench sessions (25-27 Nov 2026):
+  spirulina, chlorella, both mixed, clean water (still and shaken), milky water, an aluminium
+  sheet and dry powder. Live bloom water has not been tested.
 - Whether a direct gain command (e.g. `pg64`) and integration-time commands are worth adding.
 - Whether `+`/`-` are still useful once the GUI has sliders.
 - Nano ESP32: expected change is only `board` in `hello`.

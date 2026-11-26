@@ -49,30 +49,34 @@ int32_t bs_ratio_threshold_pct(int32_t num_b, int32_t num_sd, int32_t den_b, int
  * Decide from a measurement with diffs computed. cal may be NULL (= not calibrated).
  * Sets state / reason and run_state / run_reason to the same result:
  *   uncertain  saturated, not calibrated, no usable calibration point, low reflection,
- *              phycocyanin band only (pc_only), or a signal so close to its threshold that
- *              the answer would change (near_threshold)
- *   cyano      chl_amber and pc_amber above their thresholds
- *   algae      chl_blue or chl_amber above, pc_amber not
- *   clear      none above
+ *              moving water, or chl_amber within the margin of its threshold (near_threshold)
+ *   cyano      chl_amber above its threshold (only this signal decides about cyanobacteria)
+ *   algae      chl_blue above its threshold, chl_amber not: no cyanobacteria signal, other
+ *              algae seen (information only)
+ *   clear      neither
  */
 void bs_detect(const bs_measurement_t *m, const bs_detect_cfg_t *cfg, const bs_cal_t *cal,
                bs_detection_t *out);
 
 /* ---- Confirmation sweep (bs_sensor.c runs it, these decide) ---- */
 
-/* True if a first test result should be confirmed at other duties: anything but "clear",
+/* True if a first test result should be confirmed at other duties: "cyano", or "uncertain"
    except "not calibrated" (nothing to sweep over) and "low reflection" (a property of the
-   sample, more or less light does not change it). */
+   sample, more or less light does not change it). "clear" and "algae" (no cyanobacteria
+   signal) need no sweep. */
 bool bs_needs_confirm(const bs_detection_t *d);
 
 /* What one run said (from run_state / run_reason). */
 bs_vote_t bs_vote_of(const bs_detection_t *d);
 
 /*
- * Final answer from the votes of all runs of a test:
+ * Final answer from the votes of all runs of a test. The question is cyanobacteria or not, so
+ * CLEAR and ALGAE votes count together as "no cyanobacteria":
  *   fewer than confirm_valid_pct % of the runs gave an answer (not INVALID): uncertain/few_valid
- *   the most common answer has fewer than confirm_agree_pct % of those:   uncertain/inconsistent
- *   otherwise that answer (PC_ONLY -> uncertain/pc_only, NEAR -> uncertain/near_threshold)
+ *   cyano, no-cyano and near: the largest has fewer than confirm_agree_pct % of the answers:
+ *                                                                           uncertain/inconsistent
+ *   otherwise cyano, near (uncertain/near_threshold), or no-cyano (algae if more ALGAE than
+ *   CLEAR votes, else clear)
  */
 void bs_confirm_verdict(const uint8_t votes[BS_NUM_VOTES], const bs_detect_cfg_t *cfg,
                         bs_det_state_t *state, bs_det_reason_t *reason);

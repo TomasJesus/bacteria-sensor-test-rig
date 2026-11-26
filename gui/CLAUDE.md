@@ -1,4 +1,4 @@
-# gui/
+﻿# gui/
 
 ## Commands (run in this folder, Windows paths; on macOS/Linux use `.venv/bin/python`)
 - Setup: `python -m venv .venv` then `.venv\Scripts\python -m pip install -r requirements.txt`.
@@ -17,7 +17,7 @@
   point details). `session_log.py`: the log file (raw RX lines, TX, labels, notes).
   `main_window.py`: everything else in the window, including the sample label buttons.
 - The fake device's calibration runs on a fast clock (~15 s, 2 runs per step); the real one
-  takes ~17 minutes. Its test picks a random canned sample; non-clear ones run the confirmation
+  takes ~17 minutes. Its test picks a random canned sample; cyano / uncertain ones run the confirmation
   sweep with canned per-run results and a canned final answer.
 
 ## Checking without a screen

@@ -21,7 +21,7 @@ from .protocol import (
     ALLOWED_WHILE_BUSY, CAL_DUTIES, CAL_GAINS, NUM_CH, PHASES, PROTO_VERSION, VOTE_NAMES, Cmd,
 )
 
-FW_VER = "0.6.0-fake"
+FW_VER = "0.7.0-fake"
 GAINS = CAL_GAINS
 GAIN_FACTOR = (0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
 LETTERS = frozenset("baoc+-rmgGstTxzZk?v")
@@ -47,13 +47,13 @@ AMBER_LIGHT = (12, 10, 15, 50, 310, 1900, 310, 75, 2250, 25)
 R_CLEAR = ("clear", None, "clear")
 R_ALGAE = ("algae", None, "algae")
 R_CYANO = ("cyano", None, "cyano")
-R_PC = ("uncertain", "pc_only", "pc_only")
+R_MOVING = ("uncertain", "moving", "invalid")
 R_NEAR = ("uncertain", "near_threshold", "near")
 CONFIRM_LABEL = "Signal seen, confirming at other LED power"
-LABELS = {"clear": "No algae signal", "algae": "Algae, not clearly cyanobacteria",
+LABELS = {"clear": "No cyanobacteria signal", "algae": "No cyanobacteria signal (other algae seen)",
           "cyano": "Cyanobacteria likely",
-          "pc_only": "Uncertain: phycocyanin band only (no chlorophyll signal)",
-          "near_threshold": "Uncertain: too close to a threshold",
+          "moving": "Uncertain: water moving during the test, keep the sample still",
+          "near_threshold": "Uncertain: too close to the cyanobacteria threshold",
           "inconsistent": "Uncertain: results differ between LED power levels",
           "low_reflection": "Uncertain: too little LED light comes back from the sample",
           "saturated": "Uncertain: sensor saturated", "not_calibrated": "Uncertain: not calibrated",
@@ -65,10 +65,11 @@ LABELS = {"clear": "No algae signal", "algae": "Algae, not clearly cyanobacteria
 # pc_amber)). Only the first run decides whether a sweep runs.
 SAMPLES = (
     ("clean water", 0, 0, [R_CLEAR], ("clear", None), (1, 0, -1)),
-    ("chlorella", 120, 10, [R_ALGAE], ("algae", None), (140, 60, 5)),
-    ("spirulina", 10, 90, [R_CYANO, R_CYANO, R_CYANO, R_ALGAE], ("cyano", None), (15, 400, 150)),
-    ("pc band only", 0, 80, [R_PC], ("uncertain", "pc_only"), (2, 20, 90)),
-    ("mixed", 30, 60, [R_PC, R_NEAR, R_CYANO, R_CLEAR], ("uncertain", "inconsistent"), (10, 48, 60)),
+    ("chlorella", 120, 10, [R_ALGAE], ("algae", None), (80, 45, -3)),
+    ("spirulina", 10, 90, [R_CYANO, R_CYANO, R_CYANO, R_NEAR], ("cyano", None), (15, 280, 50)),
+    ("spirulina + chlorella", 60, 70, [R_CYANO], ("cyano", None), (60, 230, 35)),
+    ("moving water", 0, 0, [R_MOVING, R_CLEAR, R_CLEAR], ("clear", None), (5, 2, 40)),
+    ("borderline", 5, 40, [R_NEAR, R_CYANO, R_CLEAR], ("uncertain", "inconsistent"), (5, 100, 20)),
 )
 
 # Imitates the firmware's flash: the calibration survives disconnect / reconnect.
@@ -429,6 +430,8 @@ class FakeDevice(DeviceLink):
             msg["rise_blue"] = [random.randint(-3, 3) if i != F8 else int(extra_f8 * random.uniform(0, 0.2))
                                 for i in range(NUM_CH)]
             msg["rise_amber"] = [random.randint(-3, 3) for _ in range(NUM_CH)]
+            msg["spread_blue"] = [abs(v) + random.randint(0, 3) for v in msg["rise_blue"]]
+            msg["spread_amber"] = [abs(v) + random.randint(0, 3) for v in msg["rise_amber"]]
         return msg, diff_b, diff_a
 
     def _finish_sequence(self, now: int) -> None:
@@ -454,8 +457,9 @@ class FakeDevice(DeviceLink):
             run_state, run_reason, vote = "uncertain", "no_cal_point", "invalid"
         seq["votes"][vote] += 1
 
-        # First test not clear and a calibration stored: plan the sweep (like the firmware).
-        if seq["run"] == 1 and run_state != "clear" and run_reason != "not_calibrated":
+        # First test cyano or uncertain (not for lack of calibration / light): plan the sweep.
+        if seq["run"] == 1 and (run_state == "cyano" or (
+                run_state == "uncertain" and run_reason not in ("not_calibrated", "low_reflection"))):
             seq["plan"] = self._sweep_plan()
             seq["runs"] = 1 + len(seq["plan"])
 
@@ -480,10 +484,13 @@ class FakeDevice(DeviceLink):
         why = {}
         if cal_ok:  # canned rises (made-up, not the firmware's ratio maths)
             jitter = lambda v: int(v * random.uniform(0.9, 1.1)) + random.randint(-2, 2)
-            why.update({"chl_blue": jitter(rises[0]), "chl_blue_min": 40,
-                        "chl_amber": jitter(rises[1]), "chl_amber_min": 50,
-                        "pc_amber": jitter(rises[2]), "pc_amber_min": 40,
-                        "refl_blue": random.randint(95, 105), "refl_amber": random.randint(80, 100)})
+            moving = run_reason == "moving"
+            why.update({"chl_amber": jitter(rises[1]), "chl_amber_min": 100,
+                        "chl_blue": jitter(rises[0]), "chl_blue_min": 40,
+                        "pc_amber": jitter(rises[2]),
+                        "refl_blue": random.randint(95, 105), "refl_amber": random.randint(80, 100),
+                        "move_blue": random.randint(20, 60) if moving else random.randint(0, 3),
+                        "move_amber": random.randint(20, 60) if moving else random.randint(0, 3)})
         why.update({"cal": cal_ok, "run": seq["run"], "runs": seq["runs"],
                     "pass": seq["pass"], "gain": GAINS[self.gain], "duty_blue": db, "duty_amber": da,
                     "run_state": run_state})
@@ -531,7 +538,7 @@ class FakeDevice(DeviceLink):
                 status = "ok"
             pt = {"t": "calpt", "led": led, "gain": GAINS[g], "duty": CAL_DUTIES[di], "status": status}
             if status == "ok":  # made-up: low light gives a higher (noise) threshold
-                base = 40 if led == "blue" else 50
+                base = 40 if led == "blue" else 100
                 pt["min_pct"] = max(base, int(2000 / max(1, blank[F8])))
             pt.update({"blank": blank, "sd": [random.randint(1, 20) for _ in range(NUM_CH)]})
             self.new_points[(led, g, di)] = pt

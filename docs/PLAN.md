@@ -142,49 +142,73 @@ Alternatives considered for the GUI: Tkinter (dated, awkward with streaming data
    channel that sees the LED's own reflected light, compared with the same ratio of the blank:
    `rise = (sample ratio / clean-water ratio − 1) × 100 %`. Reflection, scatter, water level,
    LED drift, gain and duty change both channels together and cancel out.
+   - `chl_amber` = F8 / F6 under amber: chlorophyll excited through phycocyanin. **The
+     cyanobacteria signal**, the only one that decides (protocol 6).
    - `chl_blue` = F8 / F3 under blue: chlorophyll excited by blue (strong in green algae).
-   - `chl_amber` = F8 / F6 under amber: chlorophyll excited through phycocyanin (cyanobacteria).
-     The cleanest signal on the bench.
-   - `pc_amber` = F7 / F6 under amber: the phycocyanin band (F7 also sees some amber LED light).
+     Information only.
+   - `pc_amber` = F7 / F6 under amber: the phycocyanin band. Reported, not used: it stops
+     growing at high concentration (phycocyanin absorbs its own light near 630 nm), and moving
+     water makes it jump (F7 sits close to the amber LED and catches more of it at some angles).
    - `refl_blue`, `refl_amber` = F3, F6 of the sample in percent of the blank.
+   - `move_blue`, `move_amber` = spread (largest − smallest) of F3, F6 within the lit phase, in
+     percent of the level.
 5. **Thresholds** per signal and grid point: `max(minimum, 5 × relative noise of the blank
-   ratio)`, the noise of numerator and denominator added, each at least 1 count. Minimums
-   (first guesses from 25 Nov): `chl_blue` 40 %, `chl_amber` 50 %, `pc_amber` 40 %. On the bench
-   the non-fluorescent targets reached at most +33 / +12 / +28 % and spirulina low +6 / +173 /
-   +61 %. Few counts (low gain × duty) give a higher threshold by themselves.
-6. Decision:
-   - `uncertain` if any channel saturated, no calibration, no usable grid point, or the sample
-     sends back less than 25 % of the blank's light (`low_reflection`: ratios of almost nothing).
-   - `cyano` if `chl_amber` and `pc_amber` are above their thresholds.
-   - `uncertain` (`pc_only`) if only `pc_amber` is above: F7 alone could be a colour change.
-   - `algae` if `chl_blue` or `chl_amber` is above, `pc_amber` not.
-   - `clear` if none is above.
-   - A signal within 10 % of its threshold gives `uncertain` (`near_threshold`) only if
-     switching it would change the answer.
-   **Open:** chlorella has not been tested. Expected: `chl_blue` clearly up, `chl_amber` a
-   little, `pc_amber` hardly. If chlorella also raises `pc_amber`, the cyano/algae split needs
-   another look (e.g. the size of `pc_amber` relative to `chl_amber`).
-7. **Confirmation sweep.** If the first test (at the user's settings) is not `clear` and a
-   calibration exists, the module repeats the test **at the same gain** with both LEDs at 30,
-   50, 70 and 100 % duty (those calibrated at that gain), then the same duties in reverse order
-   (second pass): 9 sequences, about 17 s. Only the power changes: gain and duty scale the
-   readings the same way (so sweeping both, as protocol 4 did, only repeated the same
-   sensitivity levels), and more light is a real change for the sample. Each run is decided on
-   its own (with its own grid point) and counted as a vote: clear, algae, cyano, pc_only, near
-   (threshold) or invalid (saturated, no point, low reflection). Final answer: the most common
-   vote if at least 50 % of the runs gave an answer and at least 67 % of those agree, otherwise
-   `uncertain` (`inconsistent` / `few_valid`). No sweep after `not_calibrated` or
-   `low_reflection`. Ratios do not depend on duty, so a real signal gives the same answer at
-   every duty; pass 1 vs pass 2 shows drift over time. Settings and vote limits are first
-   guesses (`bs_detect_default_cfg`).
+   ratio)`, the noise of numerator and denominator added, each at least 1 count. Minimums:
+   `chl_amber` 100 %, `chl_blue` 40 %. Few counts (low gain × duty) give a higher threshold
+   by themselves. `chl_amber` over the bench sessions of 25-27 Nov 2026:
 
-All numbers above are placeholders, set from spirulina vs chlorella vs clean-water tests.
+   | Sample | `chl_amber` |
+   |---|---|
+   | Clean water (still or shaken), aluminium, dry powder, milky water | −33 … +12 % |
+   | Chlorella trace / high | +14 … +51 % |
+   | Spirulina low … high, spirulina + chlorella mixes | +169 … +304 % |
+
+   100 % is about 2× the highest non-cyanobacteria value and 1.7× below the lowest spirulina
+   value. `chl_blue`: non-fluorescent targets up to +33 % (aluminium), milky water +20 %,
+   chlorella high +72 … +93 %.
+6. Decision (the aim is cyanobacteria; other algae only matter as information):
+   - `uncertain` if any channel saturated, no calibration, no usable grid point, the sample
+     sends back less than 25 % of the blank's light (`low_reflection`), or F3 / F6 changed by
+     more than 15 % (and more than 5 counts) within its phase (`moving`: shaken water, bubbles;
+     still samples stayed under 9 %, shaken water mostly 17–185 %).
+   - `uncertain` (`near_threshold`) if `chl_amber` is within 10 % of its threshold.
+   - `cyano` if `chl_amber` is above its threshold, whatever else is in the water.
+   - else `algae` if `chl_blue` is above its threshold, else `clear`. Both mean "no
+     cyanobacteria signal".
+   **Known edge case (accepted):** amber also excites green-algae chlorophyll a little
+   (chlorella high: +51 %). A much denser green bloom could reach 100 % and read as `cyano`.
+   No guard against it on purpose: a guard (e.g. `chl_amber` ≥ `chl_blue`) would hide
+   cyanobacteria in mixes dominated by green algae. On the boat one dense spot does not show
+   up in all samples of an area, and the data is checked by a person.
+7. **Confirmation sweep.** If the first test (at the user's settings) says `cyano` or
+   `uncertain` and a calibration exists, the module repeats the test **at the same gain** with
+   both LEDs at 30, 50, 70 and 100 % duty (those calibrated at that gain), then the same duties
+   in reverse order (second pass): 9 sequences, about 17 s. Only the power changes: gain and
+   duty scale the readings the same way (so sweeping both, as protocol 4 did, only repeated the
+   same sensitivity levels), and more light is a real change for the sample. Each run is decided
+   on its own (with its own grid point) and counted as a vote: clear, algae, cyano, near
+   (threshold) or invalid (saturated, no point, low reflection, moving). `clear` and `algae`
+   count together as "no cyanobacteria". Final answer: cyano, no cyanobacteria or near if at
+   least 50 % of the runs gave an answer and at least 67 % of those agree, otherwise
+   `uncertain` (`inconsistent` / `few_valid`). No sweep after `clear`, `algae`,
+   `not_calibrated` or `low_reflection`. Ratios do not depend on duty, so a real signal gives
+   the same answer at every duty; pass 1 vs pass 2 shows drift over time. Settings and vote
+   limits: `bs_detect_default_cfg`.
+
+The numbers above come from four bench sessions with dried commercial spirulina and chlorella
+(logs in `gui/logs/`; the readings are also unit tests in `test/test_detect`).
 Known limits to state in the report:
 
-- Dried, dead spirulina may not fluoresce like live cells.
-- Turbidity and colour change the reflected light. The ratios cancel that to first order, but
-  a target's colour can still shift a ratio a little (aluminium: F8 / F3 +33 %, F7 / F6 −44 %).
-  Blue dye and milk controls are still to be done.
+- Dried, rehydrated spirulina and chlorella are not live bloom water. Live cells may fluoresce
+  more (and show fluorescence induction, which the powder did not).
+- Turbidity and colour change the reflected light. The ratios cancel that to first order
+  (milky water, 3× the light: all ratios within ±30 %, `chl_amber` +1 %), but a target's
+  colour can still shift a ratio a little (aluminium: F8 / F3 +33 %, F7 / F6 −44 %).
+- Presence / absence only, no concentration. The amber signal does not grow in proportion to
+  concentration (self-absorption at high concentration).
+- Detection limit: the "dirty sensor" carry-over of spirulina still gave `chl_amber` about +200 %,
+  so the limit lies well below that; it has not been measured.
+- The sample must be still during a test, and settle 1–2 minutes after stirring.
 - One sensor. The clean-water calibration removes leakage and sets thresholds from noise; it is
   not a calibration against a reference instrument, so results are not concentrations.
 

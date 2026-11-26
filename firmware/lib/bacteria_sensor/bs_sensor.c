@@ -6,7 +6,7 @@
  *   job:     NONE, SINGLE (one reading) or SEQ (test sequence: 4 phases x n samples)
  *
  * A SEQ job can run several sequences back to back:
- *   SAMPLE: one sequence at the user's settings. If it is not "clear", a confirmation sweep
+ *   SAMPLE: one sequence at the user's settings. If it says "cyano" or "uncertain", a confirmation sweep
  *           follows at the same gain with both LEDs at each sweep duty (30, 50, 70, 100 %) that
  *           has usable calibration points, in two passes (the second in reverse order, so a
  *           change of the sample over time shows up as a difference between the passes). Only
@@ -72,6 +72,8 @@ static struct {
     uint8_t  samples_done;
     uint32_t sum[BS_NUM_CH];
     uint16_t first[BS_NUM_CH];  /* first sample of the phase (for rise_*) */
+    uint16_t lo[BS_NUM_CH];     /* smallest and largest sample of the phase (for spread_*) */
+    uint16_t hi[BS_NUM_CH];
     uint8_t  phase_sat[BS_NUM_CH];
     bs_measurement_t meas;
 
@@ -256,6 +258,8 @@ static void next_sequence(void)
     memset(s.meas.raw, 0, sizeof(s.meas.raw));
     memset(s.meas.rise_blue, 0, sizeof(s.meas.rise_blue));
     memset(s.meas.rise_amber, 0, sizeof(s.meas.rise_amber));
+    memset(s.meas.spread_blue, 0, sizeof(s.meas.spread_blue));
+    memset(s.meas.spread_amber, 0, sizeof(s.meas.spread_amber));
     s.phase = BS_PHASE_DARK1;
     begin_phase();
 }
@@ -482,7 +486,12 @@ static void reading_done(const uint16_t ch[BS_NUM_CH], uint32_t now)
     for (i = 0; i < BS_NUM_CH; i++) {
         s.sum[i] += ch[i];
         if (r.sat[i]) s.phase_sat[i] = 1;
-        if (s.samples_done == 0) s.first[i] = ch[i];
+        if (s.samples_done == 0) {
+            s.first[i] = s.lo[i] = s.hi[i] = ch[i];
+        } else {
+            if (ch[i] < s.lo[i]) s.lo[i] = ch[i];
+            if (ch[i] > s.hi[i]) s.hi[i] = ch[i];
+        }
     }
     s.samples_done++;
 
@@ -497,8 +506,14 @@ static void reading_done(const uint16_t ch[BS_NUM_CH], uint32_t now)
         s.meas.raw[s.phase][i] = avg;
         r.ch[i]  = avg;
         r.sat[i] = s.phase_sat[i];
-        if (s.phase == BS_PHASE_BLUE)  s.meas.rise_blue[i]  = (int32_t)ch[i] - (int32_t)s.first[i];
-        if (s.phase == BS_PHASE_AMBER) s.meas.rise_amber[i] = (int32_t)ch[i] - (int32_t)s.first[i];
+        if (s.phase == BS_PHASE_BLUE) {
+            s.meas.rise_blue[i]   = (int32_t)ch[i] - (int32_t)s.first[i];
+            s.meas.spread_blue[i] = (int32_t)s.hi[i] - (int32_t)s.lo[i];
+        }
+        if (s.phase == BS_PHASE_AMBER) {
+            s.meas.rise_amber[i]   = (int32_t)ch[i] - (int32_t)s.first[i];
+            s.meas.spread_amber[i] = (int32_t)s.hi[i] - (int32_t)s.lo[i];
+        }
         if (s.phase_sat[i]) {
             s.meas.sat = true;
             s.meas.phase_sat[s.phase] = true;

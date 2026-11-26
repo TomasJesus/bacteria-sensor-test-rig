@@ -254,6 +254,8 @@ static void send_test(const bs_measurement_t *m)
     if (m->kind == BS_SEQ_SAMPLE) {
         bl_json_i32_array(&j, "rise_blue",  m->rise_blue,  BS_NUM_CH);
         bl_json_i32_array(&j, "rise_amber", m->rise_amber, BS_NUM_CH);
+        bl_json_i32_array(&j, "spread_blue",  m->spread_blue,  BS_NUM_CH);
+        bl_json_i32_array(&j, "spread_amber", m->spread_amber, BS_NUM_CH);
     }
     send_json();
 }
@@ -268,14 +270,15 @@ static void send_detect(const bs_detection_t *d, const bs_measurement_t *m)
     bl_json_str(&j, "label", bs_det_label(d));
     bl_json_obj_begin(&j, "why");
     if (d->used_cal) {
-        bl_json_int(&j, "chl_blue", (long)d->chl_blue);
-        bl_json_int(&j, "chl_blue_min", (long)d->chl_blue_min);
         bl_json_int(&j, "chl_amber", (long)d->chl_amber);
         bl_json_int(&j, "chl_amber_min", (long)d->chl_amber_min);
+        bl_json_int(&j, "chl_blue", (long)d->chl_blue);
+        bl_json_int(&j, "chl_blue_min", (long)d->chl_blue_min);
         bl_json_int(&j, "pc_amber", (long)d->pc_amber);
-        bl_json_int(&j, "pc_amber_min", (long)d->pc_amber_min);
         bl_json_int(&j, "refl_blue", (long)d->refl_blue);
         bl_json_int(&j, "refl_amber", (long)d->refl_amber);
+        bl_json_int(&j, "move_blue", (long)d->move_blue);
+        bl_json_int(&j, "move_amber", (long)d->move_amber);
     }
     bl_json_bool(&j, "cal", d->used_cal);
     bl_json_int(&j, "run", m->attempt);

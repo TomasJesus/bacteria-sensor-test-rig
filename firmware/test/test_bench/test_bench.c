@@ -219,8 +219,8 @@ static void test_not_calibrated_is_uncertain(void)
 /* Spirulina-like: chlorophyll and phycocyanin bands up under amber, nothing under blue. */
 static void cyano_sample(void)
 {
-    fake.amber_f8 = 600;  /* F8/F6 +200 % */
-    fake.amber_f7 = 600;  /* F7/F6 +60 % */
+    fake.amber_f8 = 600;  /* F8/F6 +200 % (chl_amber) */
+    fake.amber_f7 = 600;  /* F7/F6 +60 % (pc_amber, reported only) */
 }
 
 static void test_cyano_detected(void)
@@ -237,8 +237,9 @@ static void test_cyano_detected(void)
     TEST_ASSERT_EQUAL_INT(9, count("\"run_state\":\"cyano\""));
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"cyano\""));
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""),
-        "\"votes\":{\"clear\":0,\"algae\":0,\"cyano\":9,\"pc_only\":0,\"near\":0,\"invalid\":0}"));
-    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"chl_amber\":200,\"chl_amber_min\":50"));
+        "\"votes\":{\"clear\":0,\"algae\":0,\"cyano\":9,\"near\":0,\"invalid\":0}"));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"chl_amber\":200,\"chl_amber_min\":100"));
+    TEST_ASSERT_EQUAL_INT(9, count("\"spread_amber\":["));
     TEST_ASSERT_FALSE(bs_sequence_running());
 }
 
@@ -302,6 +303,36 @@ static void test_reflection_change_is_not_a_signal(void)
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"clear\""));
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"refl_blue\":160"));
     fake.refl_pct = 60;
+    clear_output();
+    run_test();
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"clear\""));
+}
+
+/* Green algae only (chlorella-like): reported as algae, no sweep, never cyano. */
+static void test_other_algae_need_no_sweep(void)
+{
+    calibrate();
+    fake.blue_f8 = 1000;  /* F8/F3 +100 % */
+    fake.amber_f8 = 150;  /* F8/F6 +50 %: amber excites a little of their chlorophyll */
+    clear_output();
+    run_test();
+    TEST_ASSERT_EQUAL_INT(1, count("\"t\":\"test\""));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"algae\""));
+}
+
+/* Moving water: the reflected light jumps between readings. No answer, never a false cyano. */
+static void test_moving_water_gives_no_answer(void)
+{
+    calibrate();
+    fake.wobble_pct = 10; /* +/- 10 %: spread 20 % within each phase */
+    clear_output();
+    run_test();
+    TEST_ASSERT_EQUAL_INT(9, count("\"t\":\"detect\""));
+    TEST_ASSERT_EQUAL_INT(9, count("\"run_reason\":\"moving\""));
+    TEST_ASSERT_EQUAL_INT(0, count("\"run_state\":\"cyano\""));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"reason\":\"few_valid\""));
+    /* still water again: a normal answer */
+    fake.wobble_pct = 0;
     clear_output();
     run_test();
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"clear\""));
@@ -446,16 +477,14 @@ static void test_calibrating_shows_in_state(void)
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"state\""), "\"calibrating\":false"));
 }
 
-static void test_pc_band_only_stays_uncertain(void)
+static void test_pc_band_alone_is_not_cyano(void)
 {
     calibrate();
-    fake.amber_f7 = 2000; /* F7 up, F8 not: not the pattern of cells */
+    fake.amber_f7 = 2000; /* F7 up, F8 not: not cyanobacteria */
     clear_output();
     run_test();
-    TEST_ASSERT_EQUAL_INT(9, count("\"t\":\"detect\""));
-    TEST_ASSERT_EQUAL_INT(9, count("\"run_reason\":\"pc_only\""));
-    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"uncertain\""));
-    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"reason\":\"pc_only\""));
+    TEST_ASSERT_EQUAL_INT(1, count("\"t\":\"detect\""));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"clear\""));
     TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
 }
 
@@ -463,15 +492,15 @@ static void test_runs_that_disagree_are_inconsistent(void)
 {
     int i;
     calibrate();
-    fake.amber_f7 = 2000;
+    cyano_sample();
     clear_output();
     send("t");
-    /* first test + pass 1 (5 runs) pc only, then chlorophyll appears for pass 2 (4 runs) */
+    /* first test + pass 1 (5 runs) cyano, then the signal is gone for pass 2 (4 runs) */
     for (i = 0; i < 60000 && count("\"t\":\"detect\"") < 5; i++) run_ms(1);
-    fake.amber_f8 = 600;
+    fake.amber_f8 = 0;
     for (i = 0; i < 60000 && bs_sequence_running(); i++) run_ms(1);
     TEST_ASSERT_EQUAL_INT(9, count("\"t\":\"detect\""));
-    TEST_ASSERT_EQUAL_INT(4, count("\"run_state\":\"cyano\""));
+    TEST_ASSERT_EQUAL_INT(5, count("\"run_state\":\"cyano\""));
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"reason\":\"inconsistent\""));
 }
 
@@ -512,7 +541,7 @@ static void test_k_sends_the_table(void)
     TEST_ASSERT_EQUAL_INT(2 * 101, count("{\"t\":\"calpt\""));
     TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"cal\",\"src\":\"stored\""));
     TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"calpt\",\"led\":\"blue\",\"gain\":\"64x\",\"duty\":50,\"status\":\"ok\",\"min_pct\":40,"));
-    TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"calpt\",\"led\":\"amber\",\"gain\":\"64x\",\"duty\":50,\"status\":\"ok\",\"min_pct\":50,"));
+    TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"calpt\",\"led\":\"amber\",\"gain\":\"64x\",\"duty\":50,\"status\":\"ok\",\"min_pct\":100,"));
 }
 
 static void test_k_without_calibration_is_error(void)
@@ -613,6 +642,8 @@ int main(void)
     RUN_TEST(test_sweep_settings_and_order);
     RUN_TEST(test_sweep_skips_uncalibrated_duties);
     RUN_TEST(test_reflection_change_is_not_a_signal);
+    RUN_TEST(test_other_algae_need_no_sweep);
+    RUN_TEST(test_moving_water_gives_no_answer);
     RUN_TEST(test_low_reflection_needs_no_sweep);
     RUN_TEST(test_clear_needs_no_sweep);
     RUN_TEST(test_rise_shows_a_changing_signal);
@@ -622,7 +653,7 @@ int main(void)
     RUN_TEST(test_duty_between_steps_is_interpolated);
     RUN_TEST(test_no_cal_point_below_ten_percent);
     RUN_TEST(test_calibrating_shows_in_state);
-    RUN_TEST(test_pc_band_only_stays_uncertain);
+    RUN_TEST(test_pc_band_alone_is_not_cyano);
     RUN_TEST(test_runs_that_disagree_are_inconsistent);
     RUN_TEST(test_abort_during_sweep_keeps_settings);
     RUN_TEST(test_calibration_survives_reboot);
