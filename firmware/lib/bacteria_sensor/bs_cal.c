@@ -15,7 +15,7 @@ void bs_cal_default_cfg(bs_cal_cfg_t *cfg)
     cfg->runs           = 5;
     cfg->max_dark_pct   = 50; /* dark Clear above half of fs: light gets into the box */
     cfg->min_led_counts = 30; /* blue must show in F3, amber in F6 */
-    cfg->max_sd_pct     = 10; /* noise of the chl / pc channel ... */
+    cfg->max_sd_pct     = 10; /* noise of F8 (and F7 for amber) ... */
     cfg->max_sd_counts  = 50; /* ... may be up to the larger of these two */
 }
 
@@ -98,8 +98,7 @@ bs_calpt_status_t bs_cal_finish_point(const bs_cal_acc_t *acc, const bs_cal_cfg_
 {
     int i;
     int64_t n = acc->n;
-    int led_ch = (led == BS_LED_BLUE) ? BS_CH_F3 : BS_CH_F6;               /* LED seen here */
-    int sig_ch = (led == BS_LED_BLUE) ? BS_CHL_CHANNEL : BS_PC_CHANNEL;    /* signal channel */
+    int led_ch = (led == BS_LED_BLUE) ? BS_BLUE_REF_CH : BS_AMBER_REF_CH;  /* LED seen here */
     bs_calpt_status_t st;
 
     memset(out, 0, sizeof(*out));
@@ -120,7 +119,9 @@ bs_calpt_status_t bs_cal_finish_point(const bs_cal_acc_t *acc, const bs_cal_cfg_
         st = BS_CALPT_AMBIENT;
     } else if (out->mean[led_ch] < cfg->min_led_counts) {
         st = BS_CALPT_WEAK;
-    } else if (too_noisy(out->mean[sig_ch], out->sd[sig_ch], cfg)) {
+    } else if (too_noisy(out->mean[BS_CHL_CHANNEL], out->sd[BS_CHL_CHANNEL], cfg)
+               || (led == BS_LED_AMBER
+                   && too_noisy(out->mean[BS_PC_CHANNEL], out->sd[BS_PC_CHANNEL], cfg))) {
         st = BS_CALPT_UNSTABLE;
     } else {
         st = BS_CALPT_OK;
@@ -221,28 +222,6 @@ bool bs_cal_matches(const bs_cal_t *cal, uint8_t gain_index, uint8_t duty_blue,
     int32_t mean[BS_NUM_CH], sd[BS_NUM_CH];
     return bs_cal_lookup(cal, BS_LED_BLUE, gain_index, duty_blue, fs, mean, sd)
         && bs_cal_lookup(cal, BS_LED_AMBER, gain_index, duty_amber, fs, mean, sd);
-}
-
-uint8_t bs_cal_best_gains(const bs_cal_t *cal, uint8_t duty, uint8_t max, uint8_t out[])
-{
-    uint8_t n = 0;
-    int g;
-    for (g = BS_NUM_GAINS - 1; g >= 0 && n < max; g--) {
-        if (bs_cal_matches(cal, (uint8_t)g, duty, duty, cal->fs)) {
-            out[n++] = (uint8_t)g;
-        }
-    }
-    return n;
-}
-
-int32_t bs_cal_threshold(int32_t mean, int32_t sd, const bs_detect_cfg_t *d)
-{
-    int32_t t = d->min_signal;
-    int32_t k = d->k_sigma * sd;
-    int32_t drift = (int32_t)((int64_t)abs32(mean) * d->drift_pct / 100);
-    if (k > t) t = k;
-    if (drift > t) t = drift;
-    return t;
 }
 
 /* ------------------------------------------------------------------ names */

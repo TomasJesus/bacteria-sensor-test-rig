@@ -19,12 +19,12 @@ extern "C" {
 enum {
     BS_CH_F1 = 0, /* 415 nm */
     BS_CH_F2,     /* 445 nm */
-    BS_CH_F3,     /* 480 nm, blue excitation leakage */
+    BS_CH_F3,     /* 480 nm, reflected blue LED light */
     BS_CH_F4,     /* 515 nm */
     BS_CH_F5,     /* 555 nm */
-    BS_CH_F6,     /* 590 nm, amber excitation leakage */
-    BS_CH_F7,     /* 630 nm, phycocyanin fluorescence */
-    BS_CH_F8,     /* 680 nm, chlorophyll-a fluorescence */
+    BS_CH_F6,     /* 590 nm, reflected amber LED light */
+    BS_CH_F7,     /* 630 nm, phycocyanin fluorescence (+ amber LED tail) */
+    BS_CH_F8,     /* 680 nm, chlorophyll-a fluorescence (+ ~6 % of the reflected blue) */
     BS_CH_CLEAR,
     BS_CH_NIR
 };
@@ -37,11 +37,18 @@ enum {
 #define BS_CAL_DUTY_PCT   10   /* duty of step i is (i + 1) * BS_CAL_DUTY_PCT */
 #define BS_CAL_STEPS      (BS_NUM_GAINS * BS_CAL_DUTY_STEPS)
 
-/* ---- Confirmation sweep after a first test that saw something ---- */
-#define BS_CONFIRM_DUTIES   2   /* LED duties of the sweep (both LEDs at the same duty) */
-#define BS_CONFIRM_MAX_GAIN 4   /* most gains per duty */
-#define BS_CONFIRM_MAX_PASS 4   /* most passes over the sweep */
-#define BS_CONFIRM_MAX_RUNS (BS_CONFIRM_DUTIES * BS_CONFIRM_MAX_GAIN * BS_CONFIRM_MAX_PASS)
+/* ---- Saturation ----
+ * A count at or above this percent of fs counts as saturated. The AS7341 stops being linear
+ * before its digital full scale (analog saturation): on the bench (log of 25 Nov 2026) a reading
+ * of 14920 of 18000 at 512x was ~35 % too low and no channel had reached fs. */
+#define BS_SAT_PCT 75
+
+/* ---- Confirmation sweep after a first test that saw something ----
+ * Only the LED power (duty) is swept, at the user's gain: gain and duty scale the readings the
+ * same way, and more light is a real change for the sample (more to absorb), more gain is not. */
+#define BS_CONFIRM_MAX_DUTIES 6   /* most duties in one pass (both LEDs at the same duty) */
+#define BS_CONFIRM_MAX_PASS   4   /* most passes over the sweep */
+#define BS_CONFIRM_MAX_RUNS (BS_CONFIRM_MAX_DUTIES * BS_CONFIRM_MAX_PASS)
 
 /* ---- LEDs: never both on ---- */
 typedef enum {
@@ -76,7 +83,7 @@ typedef enum {
 /* ---- One reading of all channels ---- */
 typedef struct {
     uint16_t ch[BS_NUM_CH];
-    uint8_t  sat[BS_NUM_CH];  /* 1 = saturated (count >= fs) */
+    uint8_t  sat[BS_NUM_CH];  /* 1 = saturated (count >= BS_SAT_PCT % of fs) */
     bs_led_t led;             /* bank that was on */
     uint8_t  duty;            /* its duty in percent, 0 if off */
     uint8_t  gain_index;
@@ -185,10 +192,11 @@ typedef enum {
     BS_REASON_NONE = 0,
     BS_REASON_SATURATED,       /* a channel saturated: numbers can't be trusted */
     BS_REASON_NEAR_THRESHOLD,  /* a value is within the margin of a threshold */
-    BS_REASON_AMBER_ONLY,      /* signal under amber but not blue: reflection, scatter or
-                                  weakly fluorescing cyanobacteria (docs/PLAN.md section 4) */
+    BS_REASON_PC_ONLY,         /* phycocyanin band (F7) up under amber, chlorophyll band (F8)
+                                  not: not the pattern of cells, could be a colour change */
     BS_REASON_NOT_CALIBRATED,  /* no clean-water calibration stored */
     BS_REASON_NO_CAL_POINT,    /* calibration has no usable point for this gain / duty */
+    BS_REASON_LOW_REFLECTION,  /* the sample sends back too little LED light to judge ratios */
     BS_REASON_INCONSISTENT,    /* confirmation runs disagree */
     BS_REASON_FEW_VALID        /* too few confirmation runs gave a usable answer */
 } bs_det_reason_t;
@@ -198,24 +206,34 @@ typedef enum {
     BS_VOTE_CLEAR = 0,
     BS_VOTE_ALGAE,
     BS_VOTE_CYANO,
-    BS_VOTE_AMBER_ONLY,
+    BS_VOTE_PC_ONLY,
     BS_VOTE_NEAR,       /* too close to a threshold */
-    BS_VOTE_INVALID,    /* saturated, no calibration point: no answer from this run */
+    BS_VOTE_INVALID,    /* saturated, no calibration point, too little light: no answer */
     BS_NUM_VOTES
 } bs_vote_t;
 
+/*
+ * Detection works on RATIOS (docs/PLAN.md section 4): a fluorescence channel divided by the
+ * channel that sees the LED's own reflected light, compared with the same ratio in clean water.
+ * Reflection, scatter, water level and LED drift change both channels together and cancel out;
+ * fluorescence only raises the fluorescence channel. Each signal is a rise in percent:
+ *   chl_blue   F8 / F3 under blue   chlorophyll excited by blue (strong in green algae)
+ *   chl_amber  F8 / F6 under amber  chlorophyll excited through phycocyanin (cyanobacteria)
+ *   pc_amber   F7 / F6 under amber  phycocyanin band
+ * Threshold of a signal: max(its *_min_pct, noise of that ratio at the calibration point).
+ */
 typedef struct {
-    /* Thresholds come from the calibration: max(min_signal, k_sigma * sd, drift_pct * blank). */
-    int32_t min_signal;    /* lowest threshold in counts, whatever the noise */
-    int32_t k_sigma;       /* threshold in standard deviations of the clean-water noise */
-    int32_t drift_pct;     /* threshold as percent of the clean-water level (LED drift) */
-    int32_t ratio_min_pct; /* minimum pc / chl in percent for "cyano" */
-    int32_t margin_pct;    /* +/- band around each threshold that gives "uncertain" */
-    /* Confirmation sweep: when the first test is not "clear", the test is repeated at other
-       settings: for each duty, the most sensitive gains with usable calibration points. */
-    uint8_t confirm_passes;                      /* 0 = no sweep */
-    uint8_t confirm_gains;                       /* gains per duty */
-    uint8_t confirm_duty[BS_CONFIRM_DUTIES];     /* percent */
+    int32_t chl_blue_min_pct;
+    int32_t chl_amber_min_pct;
+    int32_t pc_amber_min_pct;
+    int32_t k_sigma;       /* noise part of a threshold, in standard deviations (at least 1 count) */
+    int32_t min_refl_pct;  /* sample must send back this % of the clean-water F3 / F6 light */
+    int32_t margin_pct;    /* +/- band (percent of a threshold) that gives "uncertain" */
+    /* Confirmation sweep: when the first test is not "clear", the test is repeated at the
+       user's gain with both LEDs at each of these duties (those with usable calibration). */
+    uint8_t confirm_passes;                        /* 0 = no sweep */
+    uint8_t confirm_duties;                        /* entries used in confirm_duty[] */
+    uint8_t confirm_duty[BS_CONFIRM_MAX_DUTIES];   /* percent, lowest first */
     int32_t confirm_valid_pct;  /* at least this share of runs must give an answer ... */
     int32_t confirm_agree_pct;  /* ... and this share of those must agree */
 } bs_detect_cfg_t;
@@ -224,7 +242,7 @@ typedef struct {
     uint8_t runs;            /* sequences per grid step */
     int32_t max_dark_pct;    /* dark Clear reading above this percent of fs: ambient light */
     int32_t min_led_counts;  /* blue F3 / amber F6 diff below this: point is "weak" */
-    int32_t max_sd_pct;      /* chl / pc channel noise above this percent of its level ... */
+    int32_t max_sd_pct;      /* F8 (and F7 for amber) noise above this percent of its level ... */
     int32_t max_sd_counts;   /* ... and above this many counts: unstable */
 } bs_cal_cfg_t;
 
@@ -233,12 +251,14 @@ typedef struct {
     bs_det_reason_t reason;
     bs_det_state_t  run_state;  /* what this run alone said */
     bs_det_reason_t run_reason;
-    int32_t chl;        /* chlorophyll signal used */
-    int32_t pc;         /* phycocyanin signal used */
-    int32_t ratio_pct;  /* pc * 100 / chl, capped */
-    int32_t chl_min;    /* thresholds used (0 if not calibrated) */
-    int32_t pc_min;
-    bool    used_cal;   /* signals came from net_* (calibration subtracted) */
+    /* Signals: rise of each ratio over clean water in percent (see bs_detect_cfg_t), and the
+       thresholds used. All 0 unless used_cal. */
+    int32_t chl_blue,  chl_blue_min;
+    int32_t chl_amber, chl_amber_min;
+    int32_t pc_amber,  pc_amber_min;
+    int32_t refl_blue;  /* F3 under blue, percent of clean water (reflection / scatter) */
+    int32_t refl_amber; /* F6 under amber, percent of clean water */
+    bool    used_cal;   /* a calibration point matched, so the signals above are valid */
     uint8_t attempt;    /* which run of this test (1 = first) */
     uint8_t votes[BS_NUM_VOTES]; /* runs of this test so far, by what they said */
 } bs_detection_t;

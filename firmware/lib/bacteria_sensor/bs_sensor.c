@@ -7,10 +7,12 @@
  *
  * A SEQ job can run several sequences back to back:
  *   SAMPLE: one sequence at the user's settings. If it is not "clear", a confirmation sweep
- *           follows: for each sweep duty (50 %, 100 %) the most sensitive gains with usable
- *           calibration points, in two passes (the second in reverse order, so a change of the
- *           sample over time shows up as a difference between the passes). The votes of all
- *           runs give the final answer (bs_confirm_verdict).
+ *           follows at the same gain with both LEDs at each sweep duty (30, 50, 70, 100 %) that
+ *           has usable calibration points, in two passes (the second in reverse order, so a
+ *           change of the sample over time shows up as a difference between the passes). Only
+ *           the LED power changes: gain scales the readings the same way, but more light is a
+ *           real change for the sample. The votes of all runs give the final answer
+ *           (bs_confirm_verdict).
  *   CAL:    walks the calibration grid: for every gain, for every duty step, cfg.cal.runs
  *           sequences in clean water with both LEDs at that duty. Each step gives one blue and
  *           one amber grid point. At the end the grid is checked and saved.
@@ -80,10 +82,9 @@ static struct {
     bs_cal_acc_t acc_amber;
     uint8_t      cal_gain;    /* current grid step */
     uint8_t      cal_duty;    /* duty step index */
-    uint8_t      user_gain;   /* gain to go back to after a calibration or sweep */
+    uint8_t      user_gain;   /* gain to go back to after a calibration */
 
-    /* confirmation sweep of a SAMPLE job */
-    uint8_t plan_gain[BS_CONFIRM_MAX_RUNS];
+    /* confirmation sweep of a SAMPLE job (at the user's gain) */
     uint8_t plan_duty[BS_CONFIRM_MAX_RUNS];
     uint8_t plan_pass[BS_CONFIRM_MAX_RUNS];
     uint8_t plan_n;
@@ -184,7 +185,7 @@ static bool calibrating(void)
     return s.job == JOB_SEQ && s.meas.kind == BS_SEQ_CAL;
 }
 
-/* After a calibration or sweep: back to the gain the user had set. */
+/* After a calibration: back to the gain the user had set. */
 static void restore_gain(void)
 {
     if (s.gain_index != s.user_gain) {
@@ -212,8 +213,6 @@ static void sensor_failed(bs_result_t err)
     s.job = JOB_NONE;
     if (was_cal) {
         cancel_calibration();
-    } else if (was_sequence) {
-        s.gain_index = s.user_gain; /* sent to the sensor when it comes back (bs_retry_sensor) */
     }
     if (was_sequence) {
         apply_led(BS_LED_OFF, 0);
@@ -355,17 +354,14 @@ static void cal_run_done(void)
 static uint8_t plan_confirm(void)
 {
     const bs_detect_cfg_t *c = &s.cfg.detect;
-    uint8_t one_gain[BS_CONFIRM_DUTIES * BS_CONFIRM_MAX_GAIN];
-    uint8_t one_duty[BS_CONFIRM_DUTIES * BS_CONFIRM_MAX_GAIN];
-    uint8_t n = 0, k, i, p, g[BS_CONFIRM_MAX_GAIN];
+    uint8_t one_duty[BS_CONFIRM_MAX_DUTIES];
+    uint8_t n = 0, k, i, p;
 
-    /* One pass: lower duty first, most sensitive gain first. */
-    for (k = 0; k < BS_CONFIRM_DUTIES; k++) {
-        uint8_t ng = bs_cal_best_gains(&s.cal, c->confirm_duty[k], c->confirm_gains, g);
-        for (i = 0; i < ng; i++) {
-            one_gain[n] = g[i];
-            one_duty[n] = c->confirm_duty[k];
-            n++;
+    /* One pass: the sweep duties (lowest first) that are calibrated at the user's gain. */
+    for (k = 0; k < c->confirm_duties; k++) {
+        uint8_t d = c->confirm_duty[k];
+        if (bs_cal_matches(&s.cal, s.gain_index, d, d, s.meas.fs)) {
+            one_duty[n++] = d;
         }
     }
     /* Passes alternate forwards and backwards. */
@@ -373,7 +369,6 @@ static uint8_t plan_confirm(void)
     for (p = 0; p < c->confirm_passes; p++) {
         for (i = 0; i < n; i++) {
             uint8_t j = (p % 2 == 0) ? i : (uint8_t)(n - 1 - i);
-            s.plan_gain[s.plan_n] = one_gain[j];
             s.plan_duty[s.plan_n] = one_duty[j];
             s.plan_pass[s.plan_n] = (uint8_t)(p + 1);
             s.plan_n++;
@@ -386,12 +381,6 @@ static uint8_t plan_confirm(void)
 static void begin_confirm_run(void)
 {
     uint8_t i = s.plan_idx++;
-    s.gain_index = s.plan_gain[i];
-    if (!bs_hw_sensor_set_gain(s.gain_index)) {
-        sensor_failed(BS_ERR_SENSOR_TIMEOUT);
-        return;
-    }
-    s.meas.gain_index = s.gain_index;
     s.meas.duty_blue  = s.plan_duty[i];
     s.meas.duty_amber = s.plan_duty[i];
     s.meas.pass       = s.plan_pass[i];
@@ -401,7 +390,6 @@ static void begin_confirm_run(void)
 static void finish_sample(void)
 {
     hand_out_result();
-    restore_gain();
     end_job();
 }
 
@@ -458,9 +446,10 @@ static void fill_reading(bs_reading_t *r, const uint16_t ch[BS_NUM_CH], uint32_t
 {
     int i;
     uint16_t fs = bs_get_fs();
+    uint32_t limit = (uint32_t)fs * BS_SAT_PCT / 100; /* analog saturation comes first */
     for (i = 0; i < BS_NUM_CH; i++) {
         r->ch[i]  = ch[i];
-        r->sat[i] = (ch[i] >= fs) ? 1 : 0;
+        r->sat[i] = (ch[i] >= limit) ? 1 : 0;
     }
     r->led        = s.led;
     r->duty       = s.led_duty;
@@ -549,7 +538,7 @@ bool bs_init(const bs_config_t *cfg)
     s.cfg = *cfg;
     if (s.cfg.samples_per_phase == 0) s.cfg.samples_per_phase = 1;
     if (s.cfg.detect.confirm_passes > BS_CONFIRM_MAX_PASS) s.cfg.detect.confirm_passes = BS_CONFIRM_MAX_PASS;
-    if (s.cfg.detect.confirm_gains > BS_CONFIRM_MAX_GAIN) s.cfg.detect.confirm_gains = BS_CONFIRM_MAX_GAIN;
+    if (s.cfg.detect.confirm_duties > BS_CONFIRM_MAX_DUTIES) s.cfg.detect.confirm_duties = BS_CONFIRM_MAX_DUTIES;
     if (s.cfg.cal.runs == 0) s.cfg.cal.runs = 1;
     if (s.cfg.gain_index >= BS_NUM_GAINS) s.cfg.gain_index = BS_NUM_GAINS - 1;
     s.duty_blue  = (cfg->duty_blue  > 100) ? 100 : cfg->duty_blue;
@@ -734,8 +723,6 @@ void bs_abort(void)
 {
     if (calibrating()) {
         cancel_calibration();
-    } else if (s.job == JOB_SEQ) {
-        restore_gain(); /* a sweep may have changed it */
     }
     s.job = JOB_NONE;
     s.rd  = RD_IDLE;

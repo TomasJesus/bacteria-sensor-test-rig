@@ -206,7 +206,7 @@ static void test_abort_stops_sequence(void)
 
 static void test_not_calibrated_is_uncertain(void)
 {
-    fake.blue_f8 = 1000;
+    fake.amber_f8 = 600;
     fake.amber_f7 = 600;
     send("t");
     clear_output();
@@ -216,64 +216,106 @@ static void test_not_calibrated_is_uncertain(void)
     TEST_ASSERT_EQUAL_INT(0, count("\"net_blue\""));
 }
 
+/* Spirulina-like: chlorophyll and phycocyanin bands up under amber, nothing under blue. */
+static void cyano_sample(void)
+{
+    fake.amber_f8 = 600;  /* F8/F6 +200 % */
+    fake.amber_f7 = 600;  /* F7/F6 +60 % */
+}
+
 static void test_cyano_detected(void)
 {
     calibrate();
-    fake.blue_f8 = 1000;  /* at duty 50 %: 500 counts */
-    fake.amber_f7 = 600;  /* 300 counts */
-    send("t");
+    cyano_sample();
     clear_output();
-    run_ms(3000);
-    run_ms(30000);
-    /* first test, then a sweep of 2 passes x 2 duties x 3 gains: 13 runs */
-    TEST_ASSERT_EQUAL_INT(13, count("\"t\":\"test\""));
-    TEST_ASSERT_EQUAL_INT(13, count("\"t\":\"detect\""));
-    TEST_ASSERT_EQUAL_INT(2, count("\"run\":1,\"runs\":13,\"pass\":0")); /* test + detect */
-    TEST_ASSERT_EQUAL_INT(12, count("\"state\":\"confirm\""));
-    TEST_ASSERT_EQUAL_INT(13, count("\"run_state\":\"cyano\""));
+    run_test();
+    /* first test, then a sweep of 2 passes x 4 duties: 9 runs */
+    TEST_ASSERT_EQUAL_INT(9, count("\"t\":\"test\""));
+    TEST_ASSERT_EQUAL_INT(9, count("\"t\":\"detect\""));
+    TEST_ASSERT_EQUAL_INT(2, count("\"run\":1,\"runs\":9,\"pass\":0")); /* test + detect */
+    TEST_ASSERT_EQUAL_INT(8, count("\"state\":\"confirm\""));
+    TEST_ASSERT_EQUAL_INT(9, count("\"run_state\":\"cyano\""));
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"cyano\""));
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""),
-        "\"votes\":{\"clear\":0,\"algae\":0,\"cyano\":13,\"amber_only\":0,\"near\":0,\"invalid\":0}"));
+        "\"votes\":{\"clear\":0,\"algae\":0,\"cyano\":9,\"pc_only\":0,\"near\":0,\"invalid\":0}"));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"chl_amber\":200,\"chl_amber_min\":50"));
     TEST_ASSERT_FALSE(bs_sequence_running());
 }
 
-/* Sweep order: duty 50 % then 100 %, most sensitive usable gains first; pass 2 reversed. */
+/* Sweep: the user's gain, both LEDs at 30, 50, 70, 100 %, then the same in reverse. */
 static void test_sweep_settings_and_order(void)
 {
-    static const char *const expect[12] = {
-        "\"pass\":1,\"gain\":\"256x\",\"fs\":18000,\"duty\":{\"blue\":50,\"amber\":50}",
-        "\"pass\":1,\"gain\":\"128x\",\"fs\":18000,\"duty\":{\"blue\":50,\"amber\":50}",
+    static const char *const expect[8] = {
+        "\"pass\":1,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":30,\"amber\":30}",
         "\"pass\":1,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":50,\"amber\":50}",
-        "\"pass\":1,\"gain\":\"128x\",\"fs\":18000,\"duty\":{\"blue\":100,\"amber\":100}",
+        "\"pass\":1,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":70,\"amber\":70}",
         "\"pass\":1,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":100,\"amber\":100}",
-        "\"pass\":1,\"gain\":\"32x\",\"fs\":18000,\"duty\":{\"blue\":100,\"amber\":100}",
-        "\"pass\":2,\"gain\":\"32x\",\"fs\":18000,\"duty\":{\"blue\":100,\"amber\":100}",
         "\"pass\":2,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":100,\"amber\":100}",
-        "\"pass\":2,\"gain\":\"128x\",\"fs\":18000,\"duty\":{\"blue\":100,\"amber\":100}",
+        "\"pass\":2,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":70,\"amber\":70}",
         "\"pass\":2,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":50,\"amber\":50}",
-        "\"pass\":2,\"gain\":\"128x\",\"fs\":18000,\"duty\":{\"blue\":50,\"amber\":50}",
-        "\"pass\":2,\"gain\":\"256x\",\"fs\":18000,\"duty\":{\"blue\":50,\"amber\":50}",
+        "\"pass\":2,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":30,\"amber\":30}",
     };
     const char *p;
     int i;
     calibrate();
-    send("pb30\n");
-    fake.blue_f8 = 1000;
-    fake.amber_f7 = 600;
+    send("pb40\n");
+    cyano_sample();
     clear_output();
     run_test();
-    p = strstr(out, "\"pass\":0,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":30,\"amber\":50}");
+    p = strstr(out, "\"pass\":0,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":40,\"amber\":50}");
     TEST_ASSERT_NOT_NULL(p);
-    for (i = 0; i < 12; i++) {
+    for (i = 0; i < 8; i++) {
         p = strstr(p + 1, expect[i]);
         TEST_ASSERT_NOT_NULL_MESSAGE(p, expect[i]);
     }
+    TEST_ASSERT_EQUAL_INT(0, count("\"gain\":\"128x\""));
     /* user settings untouched afterwards */
     TEST_ASSERT_EQUAL_UINT8(7, bs_get_gain_index());
     TEST_ASSERT_EQUAL_UINT8(7, fake.gain_index);
-    TEST_ASSERT_EQUAL_UINT8(30, bs_get_duty(BS_LED_BLUE));
+    TEST_ASSERT_EQUAL_UINT8(40, bs_get_duty(BS_LED_BLUE));
     TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"state\""), "\"busy\":false"));
+}
+
+/* Only duties calibrated at the user's gain are swept: at 256x, 70 % and up saturate. */
+static void test_sweep_skips_uncalibrated_duties(void)
+{
+    calibrate();
+    send("G");
+    send("G");
+    cyano_sample();
+    clear_output();
+    run_test();
+    TEST_ASSERT_EQUAL_INT(5, count("\"t\":\"test\"")); /* first + 2 x (30, 50) */
+    TEST_ASSERT_EQUAL_INT(0, count("\"duty\":{\"blue\":70"));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"cyano\""));
+}
+
+/* The bench problem: a shinier or darker sample is not a detection. */
+static void test_reflection_change_is_not_a_signal(void)
+{
+    calibrate();
+    fake.refl_pct = 160; /* e.g. a reflective sheet: every channel 1.6x */
+    clear_output();
+    run_test();
+    TEST_ASSERT_EQUAL_INT(1, count("\"t\":\"test\""));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"clear\""));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"refl_blue\":160"));
+    fake.refl_pct = 60;
+    clear_output();
+    run_test();
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"clear\""));
+}
+
+static void test_low_reflection_needs_no_sweep(void)
+{
+    calibrate();
+    fake.refl_pct = 10;
+    cyano_sample();
+    clear_output();
+    run_test();
+    TEST_ASSERT_EQUAL_INT(1, count("\"t\":\"test\""));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"reason\":\"low_reflection\""));
 }
 
 static void test_clear_needs_no_sweep(void)
@@ -308,29 +350,33 @@ static void test_calibration_walks_the_grid(void)
     TEST_ASSERT_EQUAL_INT(1, count("\"saved\":true"));
     TEST_ASSERT_EQUAL_INT(0, count("\"t\":\"detect\""));
 
-    /* 104 measured steps: 256x stops after 90 %, 512x after 50 % (both LEDs saturated). */
-    TEST_ASSERT_EQUAL_INT(2 * 104, count("{\"t\":\"calpt\""));
+    /* Saturated from 75 % of fs (13500): 256x stops after 70 %, 512x after 40 %.
+       101 measured steps. */
+    TEST_ASSERT_EQUAL_INT(2 * 101, count("{\"t\":\"calpt\""));
     TEST_ASSERT_EQUAL_INT(1, count("\"step\":1,\"steps\":110,\"run\":1,\"runs\":5,\"pct\":0"));
-    /* last measured step: 512x 50 % (step 105); the steps after it were skipped */
-    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"test\""), "\"step\":105,\"steps\":110"));
+    /* last measured step: 512x 40 % (step 104); the steps after it were skipped */
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"test\""), "\"step\":104,\"steps\":110"));
 
     /* 64x, 50 %: F8 reflection 1000 * 0.5 = 500 */
     TEST_ASSERT_EQUAL(BS_CALPT_OK, point(BS_LED_BLUE, 7, 50)->status);
     TEST_ASSERT_EQUAL_INT16(500, point(BS_LED_BLUE, 7, 50)->mean[BS_CH_F8]);
     TEST_ASSERT_EQUAL_INT16(500, point(BS_LED_AMBER, 7, 50)->mean[BS_CH_F7]);
-    /* 512x, 40 %: 1000 * 0.4 * 8 = 3200 */
-    TEST_ASSERT_EQUAL_INT16(3200, point(BS_LED_BLUE, 10, 40)->mean[BS_CH_F8]);
+    /* 512x, 30 %: 1000 * 0.3 * 8 = 2400 (F3 12000: below the 75 % limit) */
+    TEST_ASSERT_EQUAL_INT16(2400, point(BS_LED_BLUE, 10, 30)->mean[BS_CH_F8]);
+    TEST_ASSERT_EQUAL_INT16(150, point(BS_LED_AMBER, 7, 50)->mean[BS_CH_F8]);
+    TEST_ASSERT_EQUAL(BS_CALPT_SATURATED, point(BS_LED_BLUE, 10, 40)->status); /* F3 16000 */
     /* 0.5x, 10 %: F3 only ~4 counts: weak. 4x, 10 %: F3 62: usable */
     TEST_ASSERT_EQUAL(BS_CALPT_WEAK, point(BS_LED_BLUE, 0, 10)->status);
     TEST_ASSERT_EQUAL(BS_CALPT_OK, point(BS_LED_BLUE, 3, 10)->status);
     /* saturated, and the skipped duties above it marked saturated too */
-    TEST_ASSERT_EQUAL(BS_CALPT_SATURATED, point(BS_LED_AMBER, 9, 90)->status);
+    TEST_ASSERT_EQUAL(BS_CALPT_SATURATED, point(BS_LED_AMBER, 9, 70)->status);
     TEST_ASSERT_EQUAL(BS_CALPT_SATURATED, point(BS_LED_AMBER, 9, 100)->status);
+    TEST_ASSERT_EQUAL(BS_CALPT_OK, point(BS_LED_AMBER, 9, 60)->status);
     TEST_ASSERT_EQUAL(BS_CALPT_SATURATED, point(BS_LED_BLUE, 10, 100)->status);
 
     /* summary grid: 0.5x row, weak at 10..70 % */
     TEST_ASSERT_EQUAL_INT(1, count("\"blue\":[\"wwwwwwwooo\",\"wwwooooooo\",\"wooooooooo\""));
-    TEST_ASSERT_EQUAL_INT(2, count("\"ooooooooss\",\"oooosssss")); /* blue and amber */
+    TEST_ASSERT_EQUAL_INT(2, count("\"oooooossss\",\"ooosssssss\"")); /* blue and amber */
     /* the gain is back where it was */
     TEST_ASSERT_EQUAL_UINT8(7, bs_get_gain_index());
     TEST_ASSERT_EQUAL_UINT8(7, fake.gain_index);
@@ -383,7 +429,7 @@ static void test_no_cal_point_below_ten_percent(void)
     run_test();
     /* the first test has no point; the sweep uses calibrated settings and finds clean water */
     TEST_ASSERT_EQUAL_INT(1, count("\"run_reason\":\"no_cal_point\""));
-    TEST_ASSERT_EQUAL_INT(12, count("\"net_blue\""));
+    TEST_ASSERT_EQUAL_INT(8, count("\"net_blue\""));
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"clear\""));
     TEST_ASSERT_EQUAL_UINT8(5, bs_get_duty(BS_LED_BLUE));
 }
@@ -400,16 +446,16 @@ static void test_calibrating_shows_in_state(void)
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"state\""), "\"calibrating\":false"));
 }
 
-static void test_amber_only_everywhere_stays_uncertain(void)
+static void test_pc_band_only_stays_uncertain(void)
 {
     calibrate();
-    fake.amber_f7 = 2000; /* amber signal, nothing under blue */
+    fake.amber_f7 = 2000; /* F7 up, F8 not: not the pattern of cells */
     clear_output();
     run_test();
-    TEST_ASSERT_EQUAL_INT(13, count("\"t\":\"detect\""));
-    TEST_ASSERT_EQUAL_INT(13, count("\"run_reason\":\"amber_only\""));
+    TEST_ASSERT_EQUAL_INT(9, count("\"t\":\"detect\""));
+    TEST_ASSERT_EQUAL_INT(9, count("\"run_reason\":\"pc_only\""));
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"state\":\"uncertain\""));
-    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"reason\":\"amber_only\""));
+    TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"reason\":\"pc_only\""));
     TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
 }
 
@@ -420,27 +466,29 @@ static void test_runs_that_disagree_are_inconsistent(void)
     fake.amber_f7 = 2000;
     clear_output();
     send("t");
-    /* first test + pass 1 (7 runs) amber only, then chlorophyll appears for pass 2 (6 runs) */
-    for (i = 0; i < 60000 && count("\"t\":\"detect\"") < 7; i++) run_ms(1);
-    fake.blue_f8 = 3000;
+    /* first test + pass 1 (5 runs) pc only, then chlorophyll appears for pass 2 (4 runs) */
+    for (i = 0; i < 60000 && count("\"t\":\"detect\"") < 5; i++) run_ms(1);
+    fake.amber_f8 = 600;
     for (i = 0; i < 60000 && bs_sequence_running(); i++) run_ms(1);
-    TEST_ASSERT_EQUAL_INT(13, count("\"t\":\"detect\""));
+    TEST_ASSERT_EQUAL_INT(9, count("\"t\":\"detect\""));
+    TEST_ASSERT_EQUAL_INT(4, count("\"run_state\":\"cyano\""));
     TEST_ASSERT_NOT_NULL(strstr(last_of("{\"t\":\"detect\""), "\"reason\":\"inconsistent\""));
 }
 
-static void test_abort_during_sweep_restores_gain(void)
+static void test_abort_during_sweep_keeps_settings(void)
 {
     int i;
     calibrate();
-    fake.blue_f8 = 1000;
-    fake.amber_f7 = 600;
+    cyano_sample();
     send("t");
-    for (i = 0; i < 60000 && count("\"pass\":1,\"gain\":\"256x\"") == 0; i++) run_ms(1);
+    for (i = 0; i < 60000 && count("\"pass\":1,\"gain\":\"64x\",\"fs\":18000,\"duty\":{\"blue\":70") == 0; i++) run_ms(1);
     TEST_ASSERT_TRUE(bs_sequence_running());
     send("x");
     TEST_ASSERT_FALSE(bs_sequence_running());
     TEST_ASSERT_EQUAL_UINT8(7, bs_get_gain_index());
     TEST_ASSERT_EQUAL_UINT8(7, fake.gain_index);
+    TEST_ASSERT_EQUAL_UINT8(50, bs_get_duty(BS_LED_BLUE));
+    TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
 }
 
 static void test_calibration_survives_reboot(void)
@@ -461,9 +509,10 @@ static void test_k_sends_the_table(void)
     clear_output();
     send("k");
     run_ms(10000);
-    TEST_ASSERT_EQUAL_INT(2 * 104, count("{\"t\":\"calpt\""));
+    TEST_ASSERT_EQUAL_INT(2 * 101, count("{\"t\":\"calpt\""));
     TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"cal\",\"src\":\"stored\""));
-    TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"calpt\",\"led\":\"blue\",\"gain\":\"64x\",\"duty\":50,\"status\":\"ok\",\"min\":30,"));
+    TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"calpt\",\"led\":\"blue\",\"gain\":\"64x\",\"duty\":50,\"status\":\"ok\",\"min_pct\":40,"));
+    TEST_ASSERT_EQUAL_INT(1, count("{\"t\":\"calpt\",\"led\":\"amber\",\"gain\":\"64x\",\"duty\":50,\"status\":\"ok\",\"min_pct\":50,"));
 }
 
 static void test_k_without_calibration_is_error(void)
@@ -485,7 +534,7 @@ static void test_clear_calibration_also_clears_flash(void)
 
 static void test_unstable_points_are_not_used(void)
 {
-    fake.jitter = 100; /* noise ~110: above 10 % of 500 (64x, 50 %), not of 3200 (512x, 40 %) */
+    fake.jitter = 100; /* noise ~110: above 10 % of 500 (64x, 50 %), not of 2400 (512x, 30 %) */
     calibrate();
     TEST_ASSERT_TRUE(bs_has_calibration()); /* bright points are still fine */
     TEST_ASSERT_EQUAL(BS_CALPT_UNSTABLE, point(BS_LED_BLUE, 7, 50)->status);
@@ -562,6 +611,9 @@ int main(void)
     RUN_TEST(test_not_calibrated_is_uncertain);
     RUN_TEST(test_cyano_detected);
     RUN_TEST(test_sweep_settings_and_order);
+    RUN_TEST(test_sweep_skips_uncalibrated_duties);
+    RUN_TEST(test_reflection_change_is_not_a_signal);
+    RUN_TEST(test_low_reflection_needs_no_sweep);
     RUN_TEST(test_clear_needs_no_sweep);
     RUN_TEST(test_rise_shows_a_changing_signal);
     RUN_TEST(test_calibration_walks_the_grid);
@@ -570,9 +622,9 @@ int main(void)
     RUN_TEST(test_duty_between_steps_is_interpolated);
     RUN_TEST(test_no_cal_point_below_ten_percent);
     RUN_TEST(test_calibrating_shows_in_state);
-    RUN_TEST(test_amber_only_everywhere_stays_uncertain);
+    RUN_TEST(test_pc_band_only_stays_uncertain);
     RUN_TEST(test_runs_that_disagree_are_inconsistent);
-    RUN_TEST(test_abort_during_sweep_restores_gain);
+    RUN_TEST(test_abort_during_sweep_keeps_settings);
     RUN_TEST(test_calibration_survives_reboot);
     RUN_TEST(test_k_sends_the_table);
     RUN_TEST(test_k_without_calibration_is_error);

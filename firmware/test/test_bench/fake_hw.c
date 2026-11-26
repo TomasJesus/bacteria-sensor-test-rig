@@ -18,6 +18,7 @@ void fake_hw_reset(void)
     fake.sensor_present = true;
     fake.polls_needed = 3;
     fake.store_ok = true;
+    fake.refl_pct = 100;
     reading = false;
     polls = 0;
     starts = 0;
@@ -80,14 +81,17 @@ int bs_hw_sensor_poll(uint16_t ch[BS_NUM_CH])
 
     for (i = 0; i < BS_NUM_CH; i++) ch[i] = 100; /* dark level */
     ch[BS_CH_CLEAR] = (uint16_t)(100 + fake.ambient);
+    /* Reflected LED light scales with refl_pct in every channel (also its leak into F7 / F8);
+       fluorescence (blue_f8, amber_f7, amber_f8) does not. */
     if (fake.led == BS_LED_BLUE) {
-        ch[BS_CH_F3] = lit(5000);                  /* excitation leakage */
-        ch[BS_CH_F8] = lit(1000 + fake.blue_f8);   /* reflection + chlorophyll */
+        ch[BS_CH_F3] = lit(5000L * fake.refl_pct / 100);                 /* reflected blue */
+        ch[BS_CH_F8] = lit(1000L * fake.refl_pct / 100 + fake.blue_f8);  /* leak + chlorophyll */
         ch[BS_CH_F8] = (uint16_t)(ch[BS_CH_F8] + j + fake.ramp * since_led);
     } else if (fake.led == BS_LED_AMBER) {
-        ch[BS_CH_F6] = lit(5000);
-        ch[BS_CH_F7] = lit(1000 + fake.amber_f7);
+        ch[BS_CH_F6] = lit(5000L * fake.refl_pct / 100);
+        ch[BS_CH_F7] = lit(1000L * fake.refl_pct / 100 + fake.amber_f7);
         ch[BS_CH_F7] = (uint16_t)(ch[BS_CH_F7] + j);
+        ch[BS_CH_F8] = lit(300L * fake.refl_pct / 100 + fake.amber_f8);
     }
     since_led++;
     return 1;

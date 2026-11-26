@@ -260,7 +260,6 @@ static void send_test(const bs_measurement_t *m)
 
 static void send_detect(const bs_detection_t *d, const bs_measurement_t *m)
 {
-    const bs_detect_cfg_t *cfg = &bs_get_config()->detect;
     int v;
 
     bl_json_begin(&j, "detect");
@@ -268,14 +267,16 @@ static void send_detect(const bs_detection_t *d, const bs_measurement_t *m)
     bl_json_str(&j, "state", bs_det_state_name(d->state));
     bl_json_str(&j, "label", bs_det_label(d));
     bl_json_obj_begin(&j, "why");
-    bl_json_int(&j, "chl", (long)d->chl);
-    bl_json_int(&j, "pc", (long)d->pc);
-    bl_json_int(&j, "ratio_pct", (long)d->ratio_pct);
     if (d->used_cal) {
-        bl_json_int(&j, "chl_min", (long)d->chl_min);
-        bl_json_int(&j, "pc_min", (long)d->pc_min);
+        bl_json_int(&j, "chl_blue", (long)d->chl_blue);
+        bl_json_int(&j, "chl_blue_min", (long)d->chl_blue_min);
+        bl_json_int(&j, "chl_amber", (long)d->chl_amber);
+        bl_json_int(&j, "chl_amber_min", (long)d->chl_amber_min);
+        bl_json_int(&j, "pc_amber", (long)d->pc_amber);
+        bl_json_int(&j, "pc_amber_min", (long)d->pc_amber_min);
+        bl_json_int(&j, "refl_blue", (long)d->refl_blue);
+        bl_json_int(&j, "refl_amber", (long)d->refl_amber);
     }
-    bl_json_int(&j, "ratio_min_pct", (long)cfg->ratio_min_pct);
     bl_json_bool(&j, "cal", d->used_cal);
     bl_json_int(&j, "run", m->attempt);
     bl_json_int(&j, "runs", m->attempts_max);
@@ -304,7 +305,8 @@ static void send_calpt(bs_led_t led, uint8_t gain, uint8_t duty_step)
 {
     const bs_cal_point_t *p = bs_cal_point(bs_get_calibration(), led, gain, duty_step);
     const bs_detect_cfg_t *dcfg = &bs_get_config()->detect;
-    int sig = (led == BS_LED_BLUE) ? BS_CHL_CHANNEL : BS_PC_CHANNEL;
+    int ref = (led == BS_LED_BLUE) ? BS_BLUE_REF_CH : BS_AMBER_REF_CH;
+    int32_t base = (led == BS_LED_BLUE) ? dcfg->chl_blue_min_pct : dcfg->chl_amber_min_pct;
     if (p == NULL) return;
 
     bl_json_begin(&j, "calpt");
@@ -313,7 +315,9 @@ static void send_calpt(bs_led_t led, uint8_t gain, uint8_t duty_step)
     bl_json_int(&j, "duty", (duty_step + 1) * BS_CAL_DUTY_PCT);
     bl_json_str(&j, "status", bs_calpt_status_name((bs_calpt_status_t)p->status));
     if (p->status == BS_CALPT_OK) {
-        bl_json_int(&j, "min", (long)bs_cal_threshold(p->mean[sig], p->sd[sig], dcfg));
+        /* threshold of the F8 ratio (chl_blue / chl_amber) at this point */
+        bl_json_int(&j, "min_pct", (long)bs_ratio_threshold_pct(p->mean[BS_CHL_CHANNEL],
+                    p->sd[BS_CHL_CHANNEL], p->mean[ref], p->sd[ref], base, dcfg->k_sigma));
     }
     bl_json_i16_array(&j, "blank", p->mean, BS_NUM_CH);
     bl_json_u16_array(&j, "sd", p->sd, BS_NUM_CH);
@@ -393,7 +397,7 @@ static void print_help(void)
     text("Bacteria sensor bench firmware %s (protocol %d, see docs/PROTOCOL.md)", BL_FW_VER, BL_PROTO);
     text("LEDs:   b blue, a amber, o off, c cycle, + / - duty of lit bank, pb<0-100> / pa<0-100>");
     text("Sensor: r read once, m stream on/off, g / G gain down / up, s I2C scan");
-    text("Test:   t test (confirms a signal at other settings), T auto test on/off, x abort");
+    text("Test:   t test (confirms a signal at other LED power), T auto test on/off, x abort");
     text("Cal:    z calibrate every gain and duty (clean water in the box, ~17 min), Z clear,");
     text("        k send the stored calibration table");
     text("Other:  ? help, v hello");

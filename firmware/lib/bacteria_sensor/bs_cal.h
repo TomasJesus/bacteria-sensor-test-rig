@@ -6,7 +6,8 @@
  * The calibration is a grid: every gain x duty 10..100 % (BS_CAL_DUTY_STEPS), separately for
  * the blue and the amber LED. For each grid point, several runs in clean water give the mean
  * diff per channel (the "blank": excitation light that leaks or reflects into each channel)
- * and the run-to-run noise. Detection thresholds are worked out from those when needed.
+ * and the run-to-run noise. Detection compares the sample's channel ratios with the blank's
+ * ratios and works out its thresholds from the noise (bs_detect.c).
  *
  *   per point:  bs_cal_begin(&acc);
  *               for each run: bs_cal_add(&acc, diff, saturated, dark_clear);
@@ -62,14 +63,6 @@ bool bs_cal_lookup(const bs_cal_t *cal, bs_led_t led, uint8_t gain_index, uint8_
 /* True if both LEDs have a usable lookup at these settings. */
 bool bs_cal_matches(const bs_cal_t *cal, uint8_t gain_index, uint8_t duty_blue,
                     uint8_t duty_amber, uint16_t fs);
-
-/* The most sensitive gains (highest first, at most max) where both LEDs have a usable lookup
-   at this duty. Used to plan the confirmation sweep. Returns how many were written to out. */
-uint8_t bs_cal_best_gains(const bs_cal_t *cal, uint8_t duty, uint8_t max, uint8_t out[]);
-
-/* Detection threshold for a signal with this clean-water mean and noise:
-   max(min_signal, k_sigma * sd, drift_pct % of |mean|). */
-int32_t bs_cal_threshold(int32_t mean, int32_t sd, const bs_detect_cfg_t *d);
 
 const char *bs_calpt_status_name(bs_calpt_status_t s);  /* "ok", "saturated", ... */
 char        bs_calpt_status_letter(bs_calpt_status_t s); /* 'o', 's', 'a', 'w', 'u', '-' */

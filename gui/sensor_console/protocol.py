@@ -5,7 +5,7 @@ If the protocol changes, update docs/PROTOCOL.md first, then this file.
 
 from dataclasses import dataclass
 
-PROTO_VERSION = 4
+PROTO_VERSION = 5
 BAUD = 115200
 MAX_LINE = 1536  # firmware -> PC line limit in bytes
 
@@ -58,7 +58,7 @@ TEST_COLUMNS = ("dark1", "blue", "dark2", "amber", "diff_blue", "diff_amber", "n
                 "rise_blue", "rise_amber")
 
 # Keys of the "votes" object of a "detect" message, in display order.
-VOTE_NAMES = ("clear", "algae", "cyano", "amber_only", "near", "invalid")
+VOTE_NAMES = ("clear", "algae", "cyano", "pc_only", "near", "invalid")
 
 # Columns of the calibration point details table (fields of a "calpt" message).
 CALPT_COLUMNS = ("blank", "sd")

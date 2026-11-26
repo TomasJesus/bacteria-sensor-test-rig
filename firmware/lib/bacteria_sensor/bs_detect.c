@@ -1,23 +1,30 @@
 /*
  * bs_detect.c - analysis and detection decision.
  *
- * Signals (docs/PLAN.md section 4), after subtracting the clean-water calibration:
- *   chl   = signal under blue  (channel F8): chlorophyll, all algae and cyanobacteria
- *   pc    = signal under amber (channel F7): phycocyanin, cyanobacteria only
- *   ratio = pc * 100 / chl
- * Blank and thresholds chl_min / pc_min come from the calibration grid point(s) for the test's
- * gain and duties (noise and leakage of clean water at exactly those settings).
+ * Why ratios (docs/PLAN.md section 4, bench log of 25 Nov 2026): about 6 % of the reflected
+ * blue light shows up in F8, and part of the amber light in F7. Subtracting a clean-water blank
+ * in counts left any change of reflection (other water fill, container position, a shiny or
+ * absorbing sample) in the signal: an aluminium sheet was "cyanobacteria", a refill of clean
+ * water drifted towards the threshold, and the result depended on gain and duty because the
+ * thresholds were fixed counts. Dividing each fluorescence channel by the channel that sees the
+ * LED's own reflected light cancels all of that (and gain and duty with it); fluorescence only
+ * raises the fluorescence channel. Each signal is the rise of its ratio over the same ratio in
+ * clean water, at the same calibration point:
+ *   chl_blue   F8 / F3 under blue   chlorophyll excited by blue (green algae fluoresce strongly)
+ *   chl_amber  F8 / F6 under amber  chlorophyll excited through phycocyanin (cyanobacteria);
+ *                                   the cleanest signal on the bench: 0.018 for clean water,
+ *                                   aluminium and dry powder, 2.7x / 7.6x for spirulina low / high
+ *   pc_amber   F7 / F6 under amber  phycocyanin band (F7 also sees some amber LED light)
  *
- * Rule:
- *   uncertain  saturated, not calibrated, no usable calibration point for these settings,
- *              or a value close to its threshold
- *   clear      neither signal
- *   cyano      BOTH signals, and a high enough ratio
- *   algae      blue signal, amber low (or ratio low)
- *   amber only amber signal without blue: reflection / scatter into F7, or cyanobacteria
- *              (their chlorophyll fluoresces weakly under blue). Reported as uncertain/amber_only.
+ * Rule (class of the three on/off signals):
+ *   chl_amber and pc_amber     cyano   (phycocyanin band and chlorophyll fed by it)
+ *   pc_amber alone             uncertain/pc_only (F7 alone may be a colour change)
+ *   chl_blue or chl_amber      algae   (chlorophyll, no phycocyanin band)
+ *   nothing                    clear
+ * A signal within margin_pct of its threshold makes the result uncertain/near_threshold, but
+ * only if switching that signal would change the class.
  *
- * Confirmation: a first result that is not "clear" is repeated by bs_sensor.c at other gains and
+ * Confirmation: a first result that is not "clear" is repeated by bs_sensor.c at other LED
  * duties; bs_confirm_verdict() turns the votes of all runs into the final answer.
  *
  * Integer maths only (the ESP8266 has no floating point unit).
@@ -30,16 +37,23 @@
 
 void bs_detect_default_cfg(bs_detect_cfg_t *cfg)
 {
-    /* PLACEHOLDERS. To be set from spirulina / chlorella / clean water tests. */
-    cfg->min_signal    = 30;
-    cfg->k_sigma       = 5;
-    cfg->drift_pct     = 3;
-    cfg->ratio_min_pct = 40;
-    cfg->margin_pct    = 10;
+    /* PLACEHOLDERS from one bench session (25 Nov 2026), to be checked with chlorella and
+       more clean-water fills. Rises seen there:
+         non-fluorescent (other water fill, aluminium, dry powder): chl_blue up to +33 %,
+           chl_amber up to +12 %, pc_amber up to +28 % (against an older calibration)
+         spirulina low / high: chl_blue +6 / +18 %, chl_amber +173 / +660 %, pc_amber +61 / +187 % */
+    cfg->chl_blue_min_pct  = 40;
+    cfg->chl_amber_min_pct = 50;
+    cfg->pc_amber_min_pct  = 40;
+    cfg->k_sigma           = 5;
+    cfg->min_refl_pct      = 25;
+    cfg->margin_pct        = 10;
     cfg->confirm_passes    = 2;   /* second pass in reverse order: shows drift over time */
-    cfg->confirm_gains     = 3;
-    cfg->confirm_duty[0]   = 50;  /* lower light first (light changes the cells' response) */
-    cfg->confirm_duty[1]   = 100;
+    cfg->confirm_duties    = 4;
+    cfg->confirm_duty[0]   = 30;  /* lower light first (light changes the cells' response) */
+    cfg->confirm_duty[1]   = 50;
+    cfg->confirm_duty[2]   = 70;
+    cfg->confirm_duty[3]   = 100;
     cfg->confirm_valid_pct = 50;
     cfg->confirm_agree_pct = 67;
 }
@@ -62,6 +76,46 @@ void bs_compute_diffs(bs_measurement_t *m, const bs_cal_t *cal)
         m->net_amber[i] = m->has_net ? m->diff_amber[i] - blank_a[i] : 0;
     }
 }
+
+/* ------------------------------------------------------------------ ratio maths */
+
+static int32_t cap(int64_t v)
+{
+    if (v > BS_RISE_CAP_PCT)  return BS_RISE_CAP_PCT;
+    if (v < -BS_RISE_CAP_PCT) return -BS_RISE_CAP_PCT;
+    return (int32_t)v;
+}
+
+/* a / b rounded to the nearest integer, b > 0. */
+static int64_t div_round(int64_t a, int64_t b)
+{
+    if (a >= 0) return (a + b / 2) / b;
+    return -((-a + b / 2) / b);
+}
+
+static int32_t at_least_1(int32_t v) { return v < 1 ? 1 : v; }
+
+int32_t bs_ratio_rise_pct(int32_t num_s, int32_t den_s, int32_t num_b, int32_t den_b)
+{
+    /* (num_s / den_s) / (num_b / den_b) - 1, in percent, as one integer division. */
+    int64_t top = (int64_t)num_s * at_least_1(den_b) * 100;
+    int64_t bot = (int64_t)at_least_1(den_s) * at_least_1(num_b);
+    return cap(div_round(top, bot) - 100);
+}
+
+int32_t bs_ratio_threshold_pct(int32_t num_b, int32_t num_sd, int32_t den_b, int32_t den_sd,
+                               int32_t base_pct, int32_t k_sigma)
+{
+    /* noise = k * 100 * (num_sd / num_b + den_sd / den_b), rounded up */
+    int64_t nb = at_least_1(num_b), db = at_least_1(den_b);
+    int64_t top = (int64_t)(k_sigma > 0 ? k_sigma : 0) * 100
+                * ((int64_t)at_least_1(num_sd) * db + (int64_t)at_least_1(den_sd) * nb);
+    int64_t bot = nb * db;
+    int64_t noise = (top + bot - 1) / bot;
+    return cap(noise > base_pct ? noise : base_pct);
+}
+
+/* ------------------------------------------------------------------ decision */
 
 /* True if value is within margin_pct percent of threshold (on either side). */
 static bool near_threshold(int32_t value, int32_t threshold, int32_t margin_pct)
@@ -86,25 +140,32 @@ static void set(bs_detection_t *out, bs_det_state_t state, bs_det_reason_t reaso
     out->run_reason = reason;
 }
 
+typedef enum { CLS_CLEAR, CLS_ALGAE, CLS_CYANO, CLS_PC_ONLY } cls_t;
+
+static cls_t classify(bool chl_blue, bool chl_amber, bool pc_amber)
+{
+    if (chl_amber && pc_amber) return CLS_CYANO;
+    if (pc_amber)              return CLS_PC_ONLY;
+    if (chl_amber || chl_blue) return CLS_ALGAE;
+    return CLS_CLEAR;
+}
+
+/* sample / blank in percent; blank > 0 is guaranteed by the calibration's "weak" check. */
+static int32_t refl_pct(int32_t sample, int32_t blank)
+{
+    return cap(div_round((int64_t)sample * 100, at_least_1(blank)));
+}
+
 void bs_detect(const bs_measurement_t *m, const bs_detect_cfg_t *cfg, const bs_cal_t *cal,
                bs_detection_t *out)
 {
-    bool chl_on, pc_on, ratio_on;
-    bool near_chl, near_pc, near_ratio;
-    int32_t mean[BS_NUM_CH], sd[BS_NUM_CH];
+    int32_t mb[BS_NUM_CH], sb[BS_NUM_CH], ma[BS_NUM_CH], sa[BS_NUM_CH];
+    const int32_t *db = m->diff_blue, *da = m->diff_amber;
+    bool cb, ca, pc, near_cb, near_ca, near_pc;
+    cls_t cls;
 
     memset(out, 0, sizeof(*out));
-    out->attempt  = m->attempt;
-    out->used_cal = m->has_net;
-    out->chl = m->has_net ? m->net_blue[BS_CHL_CHANNEL] : m->diff_blue[BS_CHL_CHANNEL];
-    out->pc  = m->has_net ? m->net_amber[BS_PC_CHANNEL] : m->diff_amber[BS_PC_CHANNEL];
-
-    if (out->chl > 0) {
-        int64_t r = (int64_t)(out->pc > 0 ? out->pc : 0) * 100 / out->chl;
-        out->ratio_pct = (r > BS_RATIO_CAP_PCT) ? BS_RATIO_CAP_PCT : (int32_t)r;
-    } else {
-        out->ratio_pct = (out->pc > 0) ? BS_RATIO_CAP_PCT : 0;
-    }
+    out->attempt = m->attempt;
 
     if (m->sat) {
         set(out, BS_DET_UNCERTAIN, BS_REASON_SATURATED);
@@ -114,62 +175,71 @@ void bs_detect(const bs_measurement_t *m, const bs_detect_cfg_t *cfg, const bs_c
         set(out, BS_DET_UNCERTAIN, BS_REASON_NOT_CALIBRATED);
         return;
     }
-    if (!m->has_net) {
+    if (m->kind != BS_SEQ_SAMPLE
+        || !bs_cal_lookup(cal, BS_LED_BLUE, m->gain_index, m->duty_blue, m->fs, mb, sb)
+        || !bs_cal_lookup(cal, BS_LED_AMBER, m->gain_index, m->duty_amber, m->fs, ma, sa)) {
         set(out, BS_DET_UNCERTAIN, BS_REASON_NO_CAL_POINT);
         return;
     }
+    out->used_cal = true;
 
-    /* Thresholds from the clean-water noise and level at exactly these settings. */
-    bs_cal_lookup(cal, BS_LED_BLUE, m->gain_index, m->duty_blue, m->fs, mean, sd);
-    out->chl_min = bs_cal_threshold(mean[BS_CHL_CHANNEL], sd[BS_CHL_CHANNEL], cfg);
-    bs_cal_lookup(cal, BS_LED_AMBER, m->gain_index, m->duty_amber, m->fs, mean, sd);
-    out->pc_min  = bs_cal_threshold(mean[BS_PC_CHANNEL], sd[BS_PC_CHANNEL], cfg);
+    /* Signals: ratio rises against clean water at exactly these settings. */
+    out->refl_blue  = refl_pct(db[BS_BLUE_REF_CH], mb[BS_BLUE_REF_CH]);
+    out->refl_amber = refl_pct(da[BS_AMBER_REF_CH], ma[BS_AMBER_REF_CH]);
+    out->chl_blue  = bs_ratio_rise_pct(db[BS_CHL_CHANNEL], db[BS_BLUE_REF_CH],
+                                       mb[BS_CHL_CHANNEL], mb[BS_BLUE_REF_CH]);
+    out->chl_amber = bs_ratio_rise_pct(da[BS_CHL_CHANNEL], da[BS_AMBER_REF_CH],
+                                       ma[BS_CHL_CHANNEL], ma[BS_AMBER_REF_CH]);
+    out->pc_amber  = bs_ratio_rise_pct(da[BS_PC_CHANNEL], da[BS_AMBER_REF_CH],
+                                       ma[BS_PC_CHANNEL], ma[BS_AMBER_REF_CH]);
 
-    chl_on   = out->chl >= out->chl_min;
-    pc_on    = out->pc >= out->pc_min;
-    ratio_on = out->ratio_pct >= cfg->ratio_min_pct;
-    near_chl   = near_threshold(out->chl, out->chl_min, cfg->margin_pct);
-    near_pc    = near_threshold(out->pc, out->pc_min, cfg->margin_pct);
-    near_ratio = near_threshold(out->ratio_pct, cfg->ratio_min_pct, cfg->margin_pct);
+    /* Thresholds: the configured minimum, or more where the clean-water ratio is noisy. */
+    out->chl_blue_min  = bs_ratio_threshold_pct(mb[BS_CHL_CHANNEL], sb[BS_CHL_CHANNEL],
+                                                mb[BS_BLUE_REF_CH], sb[BS_BLUE_REF_CH],
+                                                cfg->chl_blue_min_pct, cfg->k_sigma);
+    out->chl_amber_min = bs_ratio_threshold_pct(ma[BS_CHL_CHANNEL], sa[BS_CHL_CHANNEL],
+                                                ma[BS_AMBER_REF_CH], sa[BS_AMBER_REF_CH],
+                                                cfg->chl_amber_min_pct, cfg->k_sigma);
+    out->pc_amber_min  = bs_ratio_threshold_pct(ma[BS_PC_CHANNEL], sa[BS_PC_CHANNEL],
+                                                ma[BS_AMBER_REF_CH], sa[BS_AMBER_REF_CH],
+                                                cfg->pc_amber_min_pct, cfg->k_sigma);
 
-    if (!chl_on && !pc_on) {
-        if (near_chl || near_pc) set(out, BS_DET_UNCERTAIN, BS_REASON_NEAR_THRESHOLD);
-        else                     set(out, BS_DET_CLEAR, BS_REASON_NONE);
+    /* Almost no LED light back (very dark or blocking sample): the ratios mean little. */
+    if (out->refl_blue < cfg->min_refl_pct || out->refl_amber < cfg->min_refl_pct) {
+        set(out, BS_DET_UNCERTAIN, BS_REASON_LOW_REFLECTION);
         return;
     }
 
-    if (pc_on && !chl_on) {
-        /* Amber signal but no blue signal: most likely a reflection, not cells.
-           Just below chl_min could still be real chlorophyll, so that stays "near". */
-        if (near_chl) set(out, BS_DET_UNCERTAIN, BS_REASON_NEAR_THRESHOLD);
-        else          set(out, BS_DET_UNCERTAIN, BS_REASON_AMBER_ONLY);
-        return;
-    }
+    cb = out->chl_blue  >= out->chl_blue_min;
+    ca = out->chl_amber >= out->chl_amber_min;
+    pc = out->pc_amber  >= out->pc_amber_min;
+    near_cb = near_threshold(out->chl_blue,  out->chl_blue_min,  cfg->margin_pct);
+    near_ca = near_threshold(out->chl_amber, out->chl_amber_min, cfg->margin_pct);
+    near_pc = near_threshold(out->pc_amber,  out->pc_amber_min,  cfg->margin_pct);
+    cls = classify(cb, ca, pc);
 
-    /* From here chl_on is true. Just above the minimum could also be "clear". */
-    if (near_chl) {
+    /* Too close to call only if the other side of that threshold gives another answer. */
+    if ((near_cb && classify(!cb, ca, pc) != cls)
+        || (near_ca && classify(cb, !ca, pc) != cls)
+        || (near_pc && classify(cb, ca, !pc) != cls)) {
         set(out, BS_DET_UNCERTAIN, BS_REASON_NEAR_THRESHOLD);
         return;
     }
-
-    if (pc_on && ratio_on) {
-        /* Signal under both LEDs. */
-        if (near_pc || near_ratio) set(out, BS_DET_UNCERTAIN, BS_REASON_NEAR_THRESHOLD);
-        else                       set(out, BS_DET_CYANO, BS_REASON_NONE);
-        return;
-    }
-
-    /* Blue signal, amber low or ratio low. */
-    if ((pc_on && near_ratio) || (ratio_on && near_pc)) {
-        set(out, BS_DET_UNCERTAIN, BS_REASON_NEAR_THRESHOLD);
-    } else {
-        set(out, BS_DET_ALGAE, BS_REASON_NONE);
+    switch (cls) {
+    case CLS_CYANO:   set(out, BS_DET_CYANO, BS_REASON_NONE); break;
+    case CLS_ALGAE:   set(out, BS_DET_ALGAE, BS_REASON_NONE); break;
+    case CLS_PC_ONLY: set(out, BS_DET_UNCERTAIN, BS_REASON_PC_ONLY); break;
+    default:          set(out, BS_DET_CLEAR, BS_REASON_NONE); break;
     }
 }
 
+/* ------------------------------------------------------------------ confirmation */
+
 bool bs_needs_confirm(const bs_detection_t *d)
 {
-    return d->run_state != BS_DET_CLEAR && d->run_reason != BS_REASON_NOT_CALIBRATED;
+    return d->run_state != BS_DET_CLEAR
+        && d->run_reason != BS_REASON_NOT_CALIBRATED
+        && d->run_reason != BS_REASON_LOW_REFLECTION;
 }
 
 bs_vote_t bs_vote_of(const bs_detection_t *d)
@@ -180,7 +250,7 @@ bs_vote_t bs_vote_of(const bs_detection_t *d)
     case BS_DET_CYANO: return BS_VOTE_CYANO;
     default: break;
     }
-    if (d->run_reason == BS_REASON_AMBER_ONLY)     return BS_VOTE_AMBER_ONLY;
+    if (d->run_reason == BS_REASON_PC_ONLY)        return BS_VOTE_PC_ONLY;
     if (d->run_reason == BS_REASON_NEAR_THRESHOLD) return BS_VOTE_NEAR;
     return BS_VOTE_INVALID;
 }
@@ -209,23 +279,25 @@ void bs_confirm_verdict(const uint8_t votes[BS_NUM_VOTES], const bs_detect_cfg_t
         return;
     }
     switch (best) {
-    case BS_VOTE_CLEAR: *state = BS_DET_CLEAR; break;
-    case BS_VOTE_ALGAE: *state = BS_DET_ALGAE; break;
-    case BS_VOTE_CYANO: *state = BS_DET_CYANO; break;
-    case BS_VOTE_AMBER_ONLY: *reason = BS_REASON_AMBER_ONLY; break;
-    default:                 *reason = BS_REASON_NEAR_THRESHOLD; break;
+    case BS_VOTE_CLEAR:   *state = BS_DET_CLEAR; break;
+    case BS_VOTE_ALGAE:   *state = BS_DET_ALGAE; break;
+    case BS_VOTE_CYANO:   *state = BS_DET_CYANO; break;
+    case BS_VOTE_PC_ONLY: *reason = BS_REASON_PC_ONLY; break;
+    default:              *reason = BS_REASON_NEAR_THRESHOLD; break;
     }
 }
+
+/* ------------------------------------------------------------------ names */
 
 const char *bs_vote_name(bs_vote_t v)
 {
     switch (v) {
-    case BS_VOTE_CLEAR:      return "clear";
-    case BS_VOTE_ALGAE:      return "algae";
-    case BS_VOTE_CYANO:      return "cyano";
-    case BS_VOTE_AMBER_ONLY: return "amber_only";
-    case BS_VOTE_NEAR:       return "near";
-    default:                 return "invalid";
+    case BS_VOTE_CLEAR:   return "clear";
+    case BS_VOTE_ALGAE:   return "algae";
+    case BS_VOTE_CYANO:   return "cyano";
+    case BS_VOTE_PC_ONLY: return "pc_only";
+    case BS_VOTE_NEAR:    return "near";
+    default:              return "invalid";
     }
 }
 
@@ -244,14 +316,15 @@ const char *bs_det_state_name(bs_det_state_t s)
 const char *bs_det_reason_name(bs_det_reason_t r)
 {
     switch (r) {
-    case BS_REASON_SATURATED:        return "saturated";
-    case BS_REASON_NEAR_THRESHOLD:   return "near_threshold";
-    case BS_REASON_AMBER_ONLY:       return "amber_only";
-    case BS_REASON_NOT_CALIBRATED:   return "not_calibrated";
-    case BS_REASON_NO_CAL_POINT:     return "no_cal_point";
-    case BS_REASON_INCONSISTENT:     return "inconsistent";
-    case BS_REASON_FEW_VALID:        return "few_valid";
-    default:                         return "";
+    case BS_REASON_SATURATED:      return "saturated";
+    case BS_REASON_NEAR_THRESHOLD: return "near_threshold";
+    case BS_REASON_PC_ONLY:        return "pc_only";
+    case BS_REASON_NOT_CALIBRATED: return "not_calibrated";
+    case BS_REASON_NO_CAL_POINT:   return "no_cal_point";
+    case BS_REASON_LOW_REFLECTION: return "low_reflection";
+    case BS_REASON_INCONSISTENT:   return "inconsistent";
+    case BS_REASON_FEW_VALID:      return "few_valid";
+    default:                       return "";
     }
 }
 
@@ -261,17 +334,18 @@ const char *bs_det_label(const bs_detection_t *d)
     case BS_DET_CLEAR:  return "No algae signal";
     case BS_DET_ALGAE:  return "Algae, not clearly cyanobacteria";
     case BS_DET_CYANO:  return "Cyanobacteria likely";
-    case BS_DET_CONFIRM: return "Signal seen, confirming at other settings";
+    case BS_DET_CONFIRM: return "Signal seen, confirming at other LED power";
     case BS_DET_UNCERTAIN:
         switch (d->reason) {
-        case BS_REASON_SATURATED:        return "Uncertain: sensor saturated";
-        case BS_REASON_NEAR_THRESHOLD:   return "Uncertain: too close to a threshold";
-        case BS_REASON_AMBER_ONLY:       return "Uncertain: amber signal only (no chlorophyll under blue)";
-        case BS_REASON_NOT_CALIBRATED:   return "Uncertain: not calibrated";
-        case BS_REASON_NO_CAL_POINT:     return "Uncertain: no usable calibration for this gain / duty";
-        case BS_REASON_INCONSISTENT:     return "Uncertain: results differ between settings";
-        case BS_REASON_FEW_VALID:        return "Uncertain: too few settings gave an answer";
-        default:                         return "Uncertain";
+        case BS_REASON_SATURATED:      return "Uncertain: sensor saturated";
+        case BS_REASON_NEAR_THRESHOLD: return "Uncertain: too close to a threshold";
+        case BS_REASON_PC_ONLY:        return "Uncertain: phycocyanin band only (no chlorophyll signal)";
+        case BS_REASON_NOT_CALIBRATED: return "Uncertain: not calibrated";
+        case BS_REASON_NO_CAL_POINT:   return "Uncertain: no usable calibration for this gain / duty";
+        case BS_REASON_LOW_REFLECTION: return "Uncertain: too little LED light comes back from the sample";
+        case BS_REASON_INCONSISTENT:   return "Uncertain: results differ between LED power levels";
+        case BS_REASON_FEW_VALID:      return "Uncertain: too few power levels gave an answer";
+        default:                       return "Uncertain";
         }
     default:
         return "No data";

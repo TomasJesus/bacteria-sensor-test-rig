@@ -10,6 +10,8 @@ typedef struct {
     int      polls_needed;   /* polls until a reading is done */
     int      blue_f8;        /* extra F8 counts while blue is on (at 64x and 100 % duty) */
     int      amber_f7;       /* extra F7 counts while amber is on (at 64x and 100 % duty) */
+    int      amber_f8;       /* extra F8 counts while amber is on (at 64x and 100 % duty) */
+    int      refl_pct;       /* reflection of the sample in percent of clean water (100) */
     bs_led_t led;            /* last LED write */
     uint8_t  duty;
     int      led_writes;

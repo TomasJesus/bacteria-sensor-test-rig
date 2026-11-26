@@ -83,7 +83,17 @@ Alternatives considered for the GUI: Tkinter (dated, awkward with streaming data
   reflection. In intact cyanobacteria, amber light also reaches chlorophyll through phycocyanin
   and shows up at 680 nm (F8 under amber). Turbidity is the other candidate: powder scatters
   more amber light into F7 than clean water does, and the calibration only covers clean water.
-  The rule below still treats amber-only as suspect until control tests decide it.
+- **Bench log of 25 Nov 2026 (`gui/logs/log_261125_232725.txt`).** About 6 % of the reflected
+  blue light (F3) shows up in F8, and the amber LED leaks into F7. Subtracting a blank in counts
+  left every change of reflection in the signal: an aluminium sheet and dry powder came out
+  "cyano", water of another fill "amber only" against an older calibration, and spirulina
+  "inconsistent" because a fixed 30-count threshold was crossed at high gain × duty only.
+  The ratios of a fluorescence channel to its reflected-light channel stayed the same for every
+  non-fluorescent target and both water fills (F8 / F6 under amber 0.018 everywhere) and rose
+  2.7× / 7.6× for spirulina low / high. Under blue, F8 / F3 hardly moved for spirulina (+6 /
+  +18 %) and moved more for aluminium (+33 %): blue barely excites cyanobacteria, as the
+  literature says. Gain and duty scale every channel the same way (linear), so the ratios do
+  not depend on them. The rule below (protocol 5) is built on these ratios.
 - **Timing (literature, Nov 2026).** The emission itself is instantaneous (nanoseconds), so no
   exposure time is needed before fluorescence appears. But how much light comes back depends on
   the cells' recent light history, on several time scales:
@@ -97,12 +107,13 @@ Alternatives considered for the GUI: Tkinter (dated, awkward with streaming data
     switch to the high one within 10–30 s of light. Several minutes of dark brings them back.
   - **Seconds to minutes:** strong blue-green light activates the orange carotenoid protein
     in cyanobacteria, which quenches the phycobilisome (phycocyanin) fluorescence. Blue comes
-    before amber in every sequence, and a sweep lights the sample for ~25 s, so the amber signal
+    before amber in every sequence, and a sweep lights the sample for ~17 s, so the amber signal
     may drop over a test.
   Consequences: fixed phase timing (already), a fixed dark wait before testing (a few minutes
   with the lid closed after changing the sample; the lab norm for dark adaptation is 10–20
   min), and a second sweep pass in reverse order so a drift over time is visible in the data
-  instead of being mistaken for a gain or duty effect.
+  instead of being mistaken for a duty effect. On the bench, `rise_*` only showed the amber LED
+  losing 0.5–1 % of its output as it warms (same in water), no induction in the powder.
 
 ### Signal chain
 
@@ -118,50 +129,67 @@ Alternatives considered for the GUI: Tkinter (dated, awkward with streaming data
    - `saturated`: a channel saturated in a run. Higher duties at that gain are then skipped.
    - `ambient_light`: a dark Clear reading above 50 % of fs (lid open).
    - `weak`: blue F3 / amber F6 diff below 30 counts (too little light to measure anything).
-   - `unstable`: noise of the chl / pc channel above both 50 counts and 10 % of its level.
+   - `unstable`: noise of F8 (and F7 for amber) above both 50 counts and 10 % of its level.
    - `ok`: usable.
    The table (~9.3 kB, 16-bit values) is saved as a file in flash (LittleFS) and loaded at boot.
    A calibration passes if each LED has at least one usable point; a failed or aborted one
    reloads the previous table from flash. Gain and duties can be changed freely afterwards:
    a test uses the points for its own gain and duties (duties between steps: blank interpolated,
-   larger noise used; below 10 %: no point). `net = diff - blank`.
-4. **Thresholds** come from the grid point, per signal:
-   `min = max(30 counts, 5 × noise, 3 % of the clean-water level)`. The 3 % term covers slow
-   LED drift, which matters where the reflection is large (amber into F7).
-5. Features (first guess, to be checked with test data):
-   - `chl = net_blue[F8]`: chlorophyll signal (blue LED, all algae and cyanobacteria).
-   - `pc = net_amber[F7]`: phycocyanin signal (amber LED, cyanobacteria only).
-   - `ratio = pc / chl`: high for cyanobacteria, low for green algae such as chlorella.
+   larger noise used; below 10 %: no point). `net = diff - blank` is reported, not used.
+   Saturated means a count ≥ 75 % of fs: the AS7341 goes non-linear before its digital full
+   scale (14920 of 18000 read ~35 % low on the bench).
+4. **Signals are ratio rises** (protocol 5). Each is a fluorescence channel divided by the
+   channel that sees the LED's own reflected light, compared with the same ratio of the blank:
+   `rise = (sample ratio / clean-water ratio − 1) × 100 %`. Reflection, scatter, water level,
+   LED drift, gain and duty change both channels together and cancel out.
+   - `chl_blue` = F8 / F3 under blue: chlorophyll excited by blue (strong in green algae).
+   - `chl_amber` = F8 / F6 under amber: chlorophyll excited through phycocyanin (cyanobacteria).
+     The cleanest signal on the bench.
+   - `pc_amber` = F7 / F6 under amber: the phycocyanin band (F7 also sees some amber LED light).
+   - `refl_blue`, `refl_amber` = F3, F6 of the sample in percent of the blank.
+5. **Thresholds** per signal and grid point: `max(minimum, 5 × relative noise of the blank
+   ratio)`, the noise of numerator and denominator added, each at least 1 count. Minimums
+   (first guesses from 25 Nov): `chl_blue` 40 %, `chl_amber` 50 %, `pc_amber` 40 %. On the bench
+   the non-fluorescent targets reached at most +33 / +12 / +28 % and spirulina low +6 / +173 /
+   +61 %. Few counts (low gain × duty) give a higher threshold by themselves.
 6. Decision:
-   - `uncertain` if any channel saturated, no calibration, no usable grid point for the test's
-     gain and duties, or a value is within a margin (10 %) of its threshold.
-   - `clear` if `chl` and `pc` are both below their thresholds.
-   - `cyano` only with a signal under **both** LEDs (`chl` and `pc` above, `ratio` above its minimum).
-   - `algae` if `chl` is above and `pc` (or the ratio) is low.
-   - Amber only (`pc` above, `chl` below): `uncertain` (`amber_only`). **Open:** see the caveat
-     above; cyanobacteria may genuinely look like this. To be decided from the bench logs.
+   - `uncertain` if any channel saturated, no calibration, no usable grid point, or the sample
+     sends back less than 25 % of the blank's light (`low_reflection`: ratios of almost nothing).
+   - `cyano` if `chl_amber` and `pc_amber` are above their thresholds.
+   - `uncertain` (`pc_only`) if only `pc_amber` is above: F7 alone could be a colour change.
+   - `algae` if `chl_blue` or `chl_amber` is above, `pc_amber` not.
+   - `clear` if none is above.
+   - A signal within 10 % of its threshold gives `uncertain` (`near_threshold`) only if
+     switching it would change the answer.
+   **Open:** chlorella has not been tested. Expected: `chl_blue` clearly up, `chl_amber` a
+   little, `pc_amber` hardly. If chlorella also raises `pc_amber`, the cyano/algae split needs
+   another look (e.g. the size of `pc_amber` relative to `chl_amber`).
 7. **Confirmation sweep.** If the first test (at the user's settings) is not `clear` and a
-   calibration exists, the module repeats the test at other settings by itself: for duty 50 %
-   then 100 % (both LEDs), the 3 most sensitive gains with usable calibration points at that
-   duty (one pass, up to 6 runs), then the same settings in reverse order (second pass): up to
-   13 sequences, about 25 s. Each run is decided on its own (with its own grid point) and
-   counted as a vote: clear, algae, cyano, amber_only, near (threshold) or invalid (saturated,
-   no point). Final answer: the most common vote if at least 50 % of the runs gave an answer and
-   at least 67 % of those agree, otherwise `uncertain` (`inconsistent` / `few_valid`).
-   Why: a real signal scales with gain and duty and stays above threshold at all of them; a
-   noise spike or a threshold set too tight at one setting does not. The per-run results in the
-   log show which settings disagree, and pass 1 vs pass 2 shows drift over time. Settings and
-   vote limits are first guesses (`bs_detect_default_cfg`).
+   calibration exists, the module repeats the test **at the same gain** with both LEDs at 30,
+   50, 70 and 100 % duty (those calibrated at that gain), then the same duties in reverse order
+   (second pass): 9 sequences, about 17 s. Only the power changes: gain and duty scale the
+   readings the same way (so sweeping both, as protocol 4 did, only repeated the same
+   sensitivity levels), and more light is a real change for the sample. Each run is decided on
+   its own (with its own grid point) and counted as a vote: clear, algae, cyano, pc_only, near
+   (threshold) or invalid (saturated, no point, low reflection). Final answer: the most common
+   vote if at least 50 % of the runs gave an answer and at least 67 % of those agree, otherwise
+   `uncertain` (`inconsistent` / `few_valid`). No sweep after `not_calibrated` or
+   `low_reflection`. Ratios do not depend on duty, so a real signal gives the same answer at
+   every duty; pass 1 vs pass 2 shows drift over time. Settings and vote limits are first
+   guesses (`bs_detect_default_cfg`).
 
 All numbers above are placeholders, set from spirulina vs chlorella vs clean-water tests.
 Known limits to state in the report:
 
 - Dried, dead spirulina may not fluoresce like live cells.
-- Turbidity scatters excitation light, and the blank only covers the water it was taken with.
+- Turbidity and colour change the reflected light. The ratios cancel that to first order, but
+  a target's colour can still shift a ratio a little (aluminium: F8 / F3 +33 %, F7 / F6 −44 %).
+  Blue dye and milk controls are still to be done.
 - One sensor. The clean-water calibration removes leakage and sets thresholds from noise; it is
   not a calibration against a reference instrument, so results are not concentrations.
 
-Possible later step: normalise by the scatter channel (F3 under blue, F6 under amber).
+Done in protocol 5: the signals are normalised by the reflected-light channel (F3 under blue,
+F6 under amber).
 
 ### Module API (sketch, plain C)
 
@@ -411,17 +439,18 @@ it is talking to.
 
 ## 10. Open questions
 
-- Detection thresholds, margins and whether F8 under amber should count towards `pc`.
+- Detection thresholds (percent per ratio) and margins, from more sessions and controls
+  (chlorella, blue dye, milk, several clean-water fills).
 - Default `n` (samples per phase), stream rate, integration time and gain.
 - Whether log scale should be the default in the GUI.
-- Calibration check limits (runs, noise limits, 3 % drift term) and the sweep settings / vote
-  limits.
-- Clean water after a fresh fill drifted from "clear" towards the threshold: does a refill change
-  the reflection more than the 5 back-to-back calibration runs show (the noise term then
-  underestimates the real spread)? To be checked in the logs.
-- Whether amber-only should count as cyanobacteria (see the caveat in section 4), and whether
-  F8 under amber should be used as a second cyanobacteria signal.
-- Turbidity: whether to correct F7 under amber by the scatter seen in F6.
+- Calibration check limits (runs, noise limits) and the sweep duties / vote limits.
+- Answered by the 25 Nov log: a refill changed the reflection by ~15 %, far more than the 5
+  back-to-back calibration runs show, but not the ratios. Amber-only is the normal cyanobacteria
+  pattern, and F8 under amber is now the main cyanobacteria signal.
+- Whether the 75 % saturation limit is right for every gain, or the AS7341 analog saturation
+  flag should be read in the hardware layer instead.
+- Spirulina's amber ratios rose ~16 % over 4 minutes (pigment still dissolving or cells moving
+  into view). How long to stir / wait before a test.
 - Whether `rise_*` (fluorescence induction) separates live cells from reflection well enough to
   be used by the rule.
 - Nano ESP32: pins (custom PCB), PWM API, native USB serial. Expected to touch only the

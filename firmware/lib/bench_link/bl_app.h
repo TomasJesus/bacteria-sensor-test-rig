@@ -19,8 +19,8 @@ extern "C" {
 #endif
 
 #define BL_FW_NAME  "sensor-test"
-#define BL_FW_VER   "0.5.0"
-#define BL_PROTO    4
+#define BL_FW_VER   "0.6.0"
+#define BL_PROTO    5
 
 #define BL_CYCLE_STEP_MS 2000 /* LED cycle: time per step */
 #define BL_STREAM_MS     200  /* stream: time between readings (about 5 Hz) */

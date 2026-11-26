@@ -12,34 +12,57 @@
 extern "C" {
 #endif
 
-/* Channels used for the two signals. First guess, see docs/PLAN.md section 4. */
-#define BS_CHL_CHANNEL BS_CH_F8 /* chlorophyll-a under blue excitation */
-#define BS_PC_CHANNEL  BS_CH_F7 /* phycocyanin under amber excitation */
+/* Channels of the ratios (see bs_detect_cfg_t in bs_types.h and docs/PLAN.md section 4). */
+#define BS_CHL_CHANNEL  BS_CH_F8 /* chlorophyll band, under both LEDs */
+#define BS_PC_CHANNEL   BS_CH_F7 /* phycocyanin band, under amber */
+#define BS_BLUE_REF_CH  BS_CH_F3 /* reflected blue light: denominator under blue */
+#define BS_AMBER_REF_CH BS_CH_F6 /* reflected amber light: denominator under amber */
 
-/* ratio_pct is capped at this value (also used when chl <= 0 but pc > 0). */
-#define BS_RATIO_CAP_PCT 9999
+/* Rises and thresholds are capped at +/- this many percent. */
+#define BS_RISE_CAP_PCT 9999
 
-/* Placeholder settings until test data exists. */
+/* Placeholder settings, first set from the bench log of 25 Nov 2026. */
 void bs_detect_default_cfg(bs_detect_cfg_t *cfg);
 
 /*
  * Fill diff_blue / diff_amber from m->raw, and net_* if m->kind is BS_SEQ_SAMPLE and cal
  * matches the measurement's settings. Sets m->has_net accordingly. cal may be NULL.
+ * net_* is only reported (diagnostic); the decision uses ratios.
  */
 void bs_compute_diffs(bs_measurement_t *m, const bs_cal_t *cal);
 
 /*
+ * Rise of the ratio num_s / den_s (sample) over num_b / den_b (clean water), in percent,
+ * capped at +/- BS_RISE_CAP_PCT. A clean-water numerator below 1 count counts as 1.
+ */
+int32_t bs_ratio_rise_pct(int32_t num_s, int32_t den_s, int32_t num_b, int32_t den_b);
+
+/*
+ * Threshold for a ratio rise, in percent: the larger of base_pct and k_sigma times the
+ * relative noise of the ratio in clean water (numerator and denominator noise added, each at
+ * least 1 count). Low light gives a high threshold: few counts are coarse steps.
+ */
+int32_t bs_ratio_threshold_pct(int32_t num_b, int32_t num_sd, int32_t den_b, int32_t den_sd,
+                               int32_t base_pct, int32_t k_sigma);
+
+/*
  * Decide from a measurement with diffs computed. cal may be NULL (= not calibrated).
- * Sets state / reason and run_state / run_reason to the same result. An amber-only signal
- * gives BS_DET_UNCERTAIN with BS_REASON_AMBER_ONLY.
+ * Sets state / reason and run_state / run_reason to the same result:
+ *   uncertain  saturated, not calibrated, no usable calibration point, low reflection,
+ *              phycocyanin band only (pc_only), or a signal so close to its threshold that
+ *              the answer would change (near_threshold)
+ *   cyano      chl_amber and pc_amber above their thresholds
+ *   algae      chl_blue or chl_amber above, pc_amber not
+ *   clear      none above
  */
 void bs_detect(const bs_measurement_t *m, const bs_detect_cfg_t *cfg, const bs_cal_t *cal,
                bs_detection_t *out);
 
 /* ---- Confirmation sweep (bs_sensor.c runs it, these decide) ---- */
 
-/* True if a first test result should be confirmed at other settings: anything but "clear",
-   except "not calibrated" (no calibration points to sweep over). */
+/* True if a first test result should be confirmed at other duties: anything but "clear",
+   except "not calibrated" (nothing to sweep over) and "low reflection" (a property of the
+   sample, more or less light does not change it). */
 bool bs_needs_confirm(const bs_detection_t *d);
 
 /* What one run said (from run_state / run_reason). */
@@ -49,7 +72,7 @@ bs_vote_t bs_vote_of(const bs_detection_t *d);
  * Final answer from the votes of all runs of a test:
  *   fewer than confirm_valid_pct % of the runs gave an answer (not INVALID): uncertain/few_valid
  *   the most common answer has fewer than confirm_agree_pct % of those:   uncertain/inconsistent
- *   otherwise that answer (AMBER_ONLY -> uncertain/amber_only, NEAR -> uncertain/near_threshold)
+ *   otherwise that answer (PC_ONLY -> uncertain/pc_only, NEAR -> uncertain/near_threshold)
  */
 void bs_confirm_verdict(const uint8_t votes[BS_NUM_VOTES], const bs_detect_cfg_t *cfg,
                         bs_det_state_t *state, bs_det_reason_t *reason);

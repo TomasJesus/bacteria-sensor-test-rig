@@ -48,7 +48,7 @@ class CalibrationView(QWidget):
         legend = " ".join(
             f"<span style='background:{bg}; color:{fg}'>&nbsp;{html.escape(name)}&nbsp;</span>"
             for name, bg, fg in CAL_STATUS.values())
-        hint = QLabel(f"Rows: gain · columns: LED duty % · number: detection threshold · "
+        hint = QLabel(f"Rows: gain · columns: LED duty % · number: threshold of the F8 ratio, % rise · "
                       f"[ ]: current settings · {legend}")
         hint.setTextFormat(Qt.TextFormat.RichText)
         hint.setWordWrap(True)
@@ -60,7 +60,8 @@ class CalibrationView(QWidget):
             box = QWidget()
             bl = QVBoxLayout(box)
             bl.setContentsMargins(0, 0, 0, 0)
-            title = QLabel(f"<b>{led.capitalize()} LED</b> (threshold: {'chl_min, F8' if led == 'blue' else 'pc_min, F7'})")
+            title = QLabel(f"<b>{led.capitalize()} LED</b> (cell: threshold in %, "
+                           f"{'chl_blue = F8/F3' if led == 'blue' else 'chl_amber = F8/F6'})")
             bl.addWidget(title)
             grid = QTableWidget(len(self.gains), len(self.duties))
             grid.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -185,13 +186,13 @@ class CalibrationView(QWidget):
         letter = self._letter(led, r, c)
         name, bg, fg = CAL_STATUS.get(letter, CAL_STATUS["-"])
         msg = self.points.get((led, self.gains[r], self.duties[c]))
-        text = str(msg["min"]) if msg is not None and "min" in msg else ""
+        text = str(msg["min_pct"]) if msg is not None and "min_pct" in msg else ""
         item = QTableWidgetItem(text)
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         item.setBackground(QBrush(QColor(bg)))
         item.setForeground(QBrush(QColor(fg)))
         item.setToolTip(f"{led} · gain {self.gains[r]} · duty {self.duties[c]} % · {name}"
-                        + (f" · threshold {text}" if text else ""))
+                        + (f" · threshold {text} % rise" if text else ""))
         if self.current is not None:
             gain, db, da = self.current
             duty = db if led == "blue" else da
@@ -219,7 +220,7 @@ class CalibrationView(QWidget):
                                       "(press Read table, or not measured).")
             self.detail.clearContents()
             return
-        min_txt = f" · threshold {msg['min']}" if "min" in msg else ""
+        min_txt = f" · threshold {msg['min_pct']} % rise" if "min_pct" in msg else ""
         self.detail_title.setText(f"{led} · {gain} · {duty} % · {msg.get('status', '?')}{min_txt}")
         for col, key in enumerate(CALPT_COLUMNS):
             values = msg.get(key)
