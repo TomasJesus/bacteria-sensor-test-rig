@@ -33,13 +33,14 @@ Rules that follow from this:
 │  src/main.cpp  (Arduino glue only: Serial ↔ bench app)                          │
 │       │                                                                         │
 │       ▼                                                                         │
-│  lib/bench_link/  ───────▶  lib/bacteria_sensor/   ◀── PORTABLE, goes on boat   │
+│  lib/bench_link/  ───────▶  lib/BacteriaSensor/src/internal/  ◀── PORTABLE      │
 │  commands, JSON,            measurement state machine, averaging,               │
 │  cycle, stream, auto        dark subtraction, calibration, detection, sweep     │
 │  (BENCH ONLY)               │                                                   │
 │                             ▼  bs_hw.h (interface, C)                           │
-│                        lib/bs_hw_arduino/  ◀── thin hardware layer, per board   │
+│                        internal/bs_hw_arduino.cpp  ◀── thin hardware layer      │
 │                        PWM pins, AS7341 driver, millis()                        │
+│  (boat: its main.cpp ──▶ BacteriaSensor.h, the easy interface on top)           │
 └──────────────────────────────────────┬──────────────────────────────────────────┘
                                        │ USB serial 115200, JSON lines / text commands
                                        ▼
@@ -47,10 +48,13 @@ Rules that follow from this:
 ```
 
 On the boat, `src/main.cpp` and `lib/bench_link/` are replaced by the boat's own main loop,
-which calls the same `bacteria_sensor` API and logs the result with GPS position.
+which includes only `BacteriaSensor.h` (pins at the top, `bacteria_begin / update /
+start_test / get_result`) and logs the result with GPS position. The `lib/BacteriaSensor/`
+folder is self-contained and is handed over as a zip.
 
 The GUI must not depend on which board is connected. When the firmware moves from the
-Wemos D1 mini to the Nano ESP32, only `lib/bs_hw_arduino/` (and `board` in `hello`) changes.
+Wemos D1 mini to the Nano ESP32, only the pin settings in `BacteriaSensor.h` (and `board` in
+`hello`) change.
 
 ## 3. Technology choices
 
@@ -269,10 +273,12 @@ busy-waits a few ms per half reading, which is acceptable.
 ```
 firmware/
   platformio.ini        envs: d1_mini (now), nano_esp32 (later), native (unit tests)
-  lib/bacteria_sensor/  PORTABLE plain C: bs_types.h, bs_sensor.c/.h, bs_detect.c/.h, bs_cal.c/.h,
-                        bs_hw.h
-  lib/bs_hw_arduino/    hardware layer: bs_hw.h implemented with Arduino + Adafruit (C++),
-                        board_pins.h with pins per board
+  lib/BacteriaSensor/   the boat library (zip this folder): README.md, library.json,
+                        examples/boat_main.cpp
+    src/BacteriaSensor.h/.c   the ONLY boat interface: settings (pins ...) + easy functions
+    src/internal/       PORTABLE plain C: bs_types.h, bs_sensor.c/.h, bs_detect.c/.h,
+                        bs_cal.c/.h, bs_hw.h; hardware layer bs_hw_arduino.cpp (Arduino +
+                        Adafruit, ESP8266 / ESP32)
   lib/bench_link/       BENCH ONLY, plain C: line command parser (bl_parse), JSON line writer
                         (bl_json), bench app logic (bl_app: commands, busy rules, cycle, stream,
                         auto test, state change detection)
@@ -436,7 +442,7 @@ it is talking to.
 | 5 | GUI on real device | Buttons control the LEDs, bars follow the sensor, state stays in sync |
 | 6 | Detection | Calibration + detection rule; spirulina, chlorella and clean water told apart in repeated bench tests (or the limits documented honestly if not) |
 | 6b | Calibration | Firmware calibration grid (done, needs bench check) + guided calibration in the GUI (later) |
-| 7 | Ready for the boat | `lib/bacteria_sensor/` builds for the Nano ESP32 with the boat's pins, without the bench layer |
+| 7 | Ready for the boat | `lib/BacteriaSensor/` builds for the Nano ESP32 with the boat's pins, without the bench layer |
 | 8 | Optional extras | History plot (session log done) |
 
 ## 8. Testing

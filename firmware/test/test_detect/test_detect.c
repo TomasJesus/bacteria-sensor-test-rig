@@ -2,6 +2,7 @@
 #include <string.h>
 #include <unity.h>
 
+#include "BacteriaSensor.h" /* makes PlatformIO link the library */
 #include "bs_cal.h"
 #include "bs_detect.h"
 

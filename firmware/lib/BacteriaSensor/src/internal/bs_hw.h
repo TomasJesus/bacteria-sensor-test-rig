@@ -1,9 +1,9 @@
 /*
  * bs_hw.h - what the bacteria sensor module needs from the board.
  *
- * PORTABLE interface. Each board implements these functions in its own hardware layer
- * (here: lib/bs_hw_arduino/). Unit tests implement them with a fake.
- * Nothing else in lib/bacteria_sensor/ touches hardware.
+ * PORTABLE interface. The Arduino implementation is bs_hw_arduino.cpp (pins and options come
+ * from the settings section of ../BacteriaSensor.h). Unit tests implement it with a fake.
+ * Nothing else in this folder touches hardware.
  */
 #ifndef BS_HW_H
 #define BS_HW_H
@@ -13,6 +13,13 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Prepare the board once, before bs_init(): LED pins low (so no bank flashes at boot), PWM,
+   I2C, flash store. */
+void bs_hw_begin(void);
+
+/* Let the board do its background work for about 1 ms (used by blocking helpers only). */
+void bs_hw_yield(void);
 
 /* Turn one bank on at duty_pct (0..100) and the other bank off. BS_LED_OFF turns both off. */
 void bs_hw_led_write(bs_led_t led, uint8_t duty_pct);

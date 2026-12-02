@@ -56,8 +56,8 @@ bs_result_t bs_request_reading(void);   /* ok if one is already pending */
 bool        bs_reading_pending(void);   /* a single reading is in progress */
 
 /* ---- Test sequence: dark1 -> blue -> dark2 -> amber, LEDs off afterwards ----
-   SAMPLE: one test at the current settings. If it is not "clear" (and a calibration exists),
-           a confirmation sweep follows by itself: cfg.detect.confirm_passes passes over the
+   SAMPLE: one test at the current settings. If it says "cyano" or "uncertain" (and a
+           calibration exists), a confirmation sweep follows by itself: cfg.detect.confirm_passes passes over the
            duties cfg.detect.confirm_duty (both LEDs) that are calibrated at the current gain
            (2 x 4 = 8 more sequences by default). The gain and the user's duties stay as set.
    CAL:    the calibration grid: for every gain and duty step (both LEDs at that duty),

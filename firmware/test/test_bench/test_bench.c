@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unity.h>
 
+#include "BacteriaSensor.h"
 #include "bl_app.h"
 #include "bs_cal.h"
 #include "bs_sensor.h"
@@ -624,6 +625,154 @@ static void test_sensor_timeout_during_sequence(void)
     TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
 }
 
+/* ------------------------------------------------------------------ BacteriaSensor.h */
+/* The boat's interface: the same engine, driven through the easy functions only. */
+
+static void easy_calibrate(void)
+{
+    TEST_ASSERT_TRUE(bacteria_begin());
+    TEST_ASSERT_FALSE(bacteria_is_calibrated());
+    TEST_ASSERT_TRUE(bacteria_run_calibration());
+    TEST_ASSERT_TRUE(bacteria_is_calibrated());
+    TEST_ASSERT_EQUAL_INT(100, bacteria_calibration_progress());
+}
+
+static void test_easy_finds_cyanobacteria(void)
+{
+    bacteria_result_t r;
+    easy_calibrate();
+    cyano_sample();
+    r = bacteria_run_test();
+    TEST_ASSERT_EQUAL(BACTERIA_CYANO_FOUND, r.answer);
+    TEST_ASSERT_EQUAL_STRING("Cyanobacteria likely", r.text);
+    TEST_ASSERT_EQUAL_STRING("", r.reason);
+    TEST_ASSERT_EQUAL_INT(9, r.runs);
+    TEST_ASSERT_EQUAL_INT(9, r.runs_cyano);
+    TEST_ASSERT_EQUAL_INT(200, r.cyano_signal_pct);
+    TEST_ASSERT_EQUAL_INT(100, r.cyano_threshold_pct);
+    TEST_ASSERT_FALSE(r.other_algae);
+    TEST_ASSERT_TRUE(r.duration_ms > 0 && r.duration_ms < 30000 /* fake readings are fast */);
+    TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
+    /* the boat settings: 64x, both LEDs at 100 % for the first run */
+    TEST_ASSERT_EQUAL_UINT8(7, fake.gain_index);
+    TEST_ASSERT_EQUAL_UINT8(100, bs_get_duty(BS_LED_BLUE));
+}
+
+static void test_easy_clean_and_other_algae(void)
+{
+    bacteria_result_t r;
+    easy_calibrate();
+    r = bacteria_run_test();
+    TEST_ASSERT_EQUAL(BACTERIA_NO_CYANO, r.answer);
+    TEST_ASSERT_EQUAL_INT(1, r.runs);            /* nothing seen: no confirmation runs */
+    TEST_ASSERT_FALSE(r.other_algae);
+    fake.blue_f8 = 1000;                         /* green algae only */
+    r = bacteria_run_test();
+    TEST_ASSERT_EQUAL(BACTERIA_NO_CYANO, r.answer);
+    TEST_ASSERT_TRUE(r.other_algae);
+}
+
+static void test_easy_non_blocking(void)
+{
+    bacteria_result_t r;
+    int i;
+    easy_calibrate();
+    cyano_sample();
+    TEST_ASSERT_TRUE(bacteria_start_test());
+    TEST_ASSERT_TRUE(bacteria_is_busy());
+    TEST_ASSERT_FALSE(bacteria_start_test());    /* already running */
+    TEST_ASSERT_FALSE(bacteria_get_result(&r));
+    for (i = 0; i < 60000 && !bacteria_get_result(&r); i++) {
+        fake.now++;
+        bacteria_update();
+    }
+    TEST_ASSERT_EQUAL(BACTERIA_CYANO_FOUND, r.answer);
+    TEST_ASSERT_FALSE(bacteria_get_result(&r));  /* handed out once */
+    TEST_ASSERT_FALSE(bacteria_is_busy());
+}
+
+static void test_easy_not_calibrated(void)
+{
+    bacteria_result_t r;
+    TEST_ASSERT_TRUE(bacteria_begin());
+    r = bacteria_run_test();
+    TEST_ASSERT_EQUAL(BACTERIA_UNCERTAIN, r.answer);
+    TEST_ASSERT_EQUAL_STRING("not_calibrated", r.reason);
+}
+
+static void test_easy_moving_water(void)
+{
+    bacteria_result_t r;
+    easy_calibrate();
+    cyano_sample();
+    fake.wobble_pct = 10;
+    r = bacteria_run_test();
+    TEST_ASSERT_EQUAL(BACTERIA_UNCERTAIN, r.answer);
+    TEST_ASSERT_EQUAL_STRING("moving", r.reason);  /* not "few_valid" */
+    TEST_ASSERT_EQUAL_INT(0, r.runs_cyano);
+}
+
+static void test_easy_sensor_missing(void)
+{
+    bacteria_result_t r;
+    fake.sensor_present = false;
+    TEST_ASSERT_FALSE(bacteria_begin());
+    TEST_ASSERT_FALSE(bacteria_sensor_found());
+    r = bacteria_run_test();
+    TEST_ASSERT_EQUAL(BACTERIA_UNCERTAIN, r.answer);
+    TEST_ASSERT_EQUAL_STRING("sensor_error", r.reason);
+    TEST_ASSERT_FALSE(bacteria_start_calibration());
+}
+
+static void test_easy_sensor_lost_during_test(void)
+{
+    bacteria_result_t r;
+    int i;
+    easy_calibrate();
+    TEST_ASSERT_TRUE(bacteria_start_test());
+    for (i = 0; i < 100; i++) { fake.now++; bacteria_update(); }
+    fake.sensor_present = false;
+    for (i = 0; i < 5000 && !bacteria_get_result(&r); i++) { fake.now++; bacteria_update(); }
+    TEST_ASSERT_EQUAL(BACTERIA_UNCERTAIN, r.answer);
+    TEST_ASSERT_EQUAL_STRING("sensor_error", r.reason);
+    TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
+}
+
+static void test_easy_stop(void)
+{
+    bacteria_result_t r;
+    int i;
+    easy_calibrate();
+    cyano_sample();
+    TEST_ASSERT_TRUE(bacteria_start_test());
+    for (i = 0; i < 30; i++) { fake.now++; bacteria_update(); }   /* still in the first run */
+    TEST_ASSERT_TRUE(bacteria_is_busy());
+    bacteria_stop();
+    TEST_ASSERT_FALSE(bacteria_is_busy());
+    TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
+    for (i = 0; i < 3000; i++) { fake.now++; bacteria_update(); }
+    TEST_ASSERT_FALSE(bacteria_get_result(&r));  /* a stopped test gives no result */
+}
+
+static void test_easy_calibration_non_blocking(void)
+{
+    bool passed = false;
+    int i, last = -1;
+    TEST_ASSERT_TRUE(bacteria_begin());
+    TEST_ASSERT_TRUE(bacteria_start_calibration());
+    for (i = 0; i < 600000 && !bacteria_get_calibration_result(&passed); i++) {
+        fake.now++;
+        bacteria_update();
+        TEST_ASSERT_TRUE(bacteria_calibration_progress() >= last); /* only goes up */
+        last = bacteria_calibration_progress();
+    }
+    TEST_ASSERT_TRUE(passed);
+    TEST_ASSERT_TRUE(bacteria_is_calibrated());
+    /* kept after a restart */
+    TEST_ASSERT_TRUE(bacteria_begin());
+    TEST_ASSERT_TRUE(bacteria_is_calibrated());
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -665,5 +814,14 @@ int main(void)
     RUN_TEST(test_abort_during_calibration_restores_old);
     RUN_TEST(test_sensor_missing_at_boot);
     RUN_TEST(test_sensor_timeout_during_sequence);
+    RUN_TEST(test_easy_finds_cyanobacteria);
+    RUN_TEST(test_easy_clean_and_other_algae);
+    RUN_TEST(test_easy_non_blocking);
+    RUN_TEST(test_easy_not_calibrated);
+    RUN_TEST(test_easy_moving_water);
+    RUN_TEST(test_easy_sensor_missing);
+    RUN_TEST(test_easy_sensor_lost_during_test);
+    RUN_TEST(test_easy_stop);
+    RUN_TEST(test_easy_calibration_non_blocking);
     return UNITY_END();
 }

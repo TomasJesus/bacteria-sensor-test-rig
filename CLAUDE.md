@@ -14,10 +14,15 @@ Two independent programs, connected only by docs/PROTOCOL.md:
   This is a bench test tool and is not part of the final boat.
 
 Firmware has three parts:
-- lib/bacteria_sensor/: PORTABLE plain C. Measurement sequence, analysis, detection. It goes
-  into the boat firmware later, so it must not depend on the bench parts or on Arduino.
-- hardware layer: the only place with Arduino, pin and sensor-library calls.
-- bench parts (serial protocol, commands, LED cycle, streaming): test harness only, stays here.
+- lib/BacteriaSensor/: the library that goes on the boat (zip this folder for the boat team).
+  - src/BacteriaSensor.h(+.c): the ONLY interface the boat uses: pin settings + easy functions
+    (bacteria_begin / update / start_test / get_result / run_calibration ...).
+  - src/internal/: PORTABLE plain C (bs_sensor, bs_detect, bs_cal, bs_types, bs_hw.h):
+    measurement sequence, analysis, detection. Must not depend on the bench parts or on Arduino.
+  - src/internal/bs_hw_arduino.cpp: hardware layer, the only place with Arduino, pin and
+    sensor-library calls (pins come from BacteriaSensor.h).
+- lib/bench_link/ + src/main.cpp: bench parts (serial protocol, commands, LED cycle, streaming):
+  test harness only, stays here. They use the internals directly.
 
 The full plan is in docs/PLAN.md. Read it before starting larger tasks.
 Background on the wider boat project is in docs/PROJECT.md. Do not edit it unless asked.

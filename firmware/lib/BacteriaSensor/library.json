@@ -1,0 +1,26 @@
+{
+  "name": "BacteriaSensor",
+  "version": "1.0.0",
+  "description": "Cyanobacteria sensor: AS7341 spectral sensor with blue and amber LEDs. One header, BacteriaSensor.h.",
+  "keywords": "cyanobacteria, algae, fluorescence, AS7341",
+  "platforms": "*",
+  "frameworks": "*",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "src"
+  },
+  "dependencies": [
+    {
+      "owner": "adafruit",
+      "name": "Adafruit AS7341",
+      "version": "^1.4.1",
+      "frameworks": "arduino"
+    },
+    {
+      "owner": "adafruit",
+      "name": "Adafruit BusIO",
+      "version": "^1.14.5",
+      "frameworks": "arduino"
+    }
+  ]
+}

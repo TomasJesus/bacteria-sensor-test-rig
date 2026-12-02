@@ -26,6 +26,17 @@ void fake_hw_reset(void)
     memset(store, 0xFF, sizeof(store)); /* erased flash reads as 0xFF */
 }
 
+void bs_hw_begin(void)
+{
+    fake.led = BS_LED_OFF;
+}
+
+/* Blocking helpers wait with this: let fake time pass. */
+void bs_hw_yield(void)
+{
+    fake.now++;
+}
+
 void bs_hw_led_write(bs_led_t led, uint8_t duty_pct)
 {
     fake.led = led;
