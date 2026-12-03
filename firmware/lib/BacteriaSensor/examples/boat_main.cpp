@@ -17,7 +17,7 @@ void setup()
     }
     if (!bacteria_is_calibrated()) {
         Serial.println("Bacteria sensor: not calibrated. Put CLEAN water in the chamber, close it,");
-        Serial.println("then call bacteria_run_calibration() once (~17 min).");
+        Serial.println("then call bacteria_run_calibration() once (~30 min).");
     }
 }
 

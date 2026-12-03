@@ -28,7 +28,7 @@
  *     bacteria_result_t r = bacteria_run_test();
  *
  * BEFORE FIRST USE: calibrate ONCE with clean tap water in the sample chamber, lid closed:
- *     bacteria_run_calibration();   (blocking, ~17 minutes)  or  bacteria_start_calibration()
+ *     bacteria_run_calibration();   (blocking, ~30 minutes)  or  bacteria_start_calibration()
  * The calibration is saved in flash and survives power-off. Calibrate again only if the
  * sample chamber, the LEDs or the sensor position change.
  *
@@ -180,7 +180,7 @@ bacteria_result_t bacteria_run_test(void);
 
 /* ---- Calibration (clean water, once) ---- */
 
-/* Start the calibration (~17 minutes) with CLEAN water in the chamber, lid closed.
+/* Start the calibration (~30 minutes) with CLEAN water in the chamber, lid closed.
    Returns false if busy or the sensor is missing. */
 bool bacteria_start_calibration(void);
 
@@ -190,7 +190,7 @@ int bacteria_calibration_progress(void);
 /* True (once) when the calibration has finished; *passed = true if it was saved. */
 bool bacteria_get_calibration_result(bool *passed);
 
-/* Blocking: calibrate (~17 min) and return true if it passed and was saved. */
+/* Blocking: calibrate (~30 min) and return true if it passed and was saved. */
 bool bacteria_run_calibration(void);
 
 /* True if a calibration is stored AND it covers BACTERIA_GAIN / BACTERIA_LED_POWER_PCT. */
@@ -207,6 +207,160 @@ void bacteria_stop(void);
 
 /* True if the AS7341 sensor is answering. */
 bool bacteria_sensor_found(void);
+
+/* ===========================================================================================
+ *  5. ADVANCED: live data, diagnosis and calibration details
+ * ===========================================================================================
+ * Everything above is enough to find cyanobacteria. This section is for the companion app's
+ * Sensor page (calibrating and diagnosing the sensor) and for detailed logging to the SD card.
+ * You only pass these values on (telemetry, log); you do not need to understand them.
+ * All of it is non-blocking except bacteria_run_reading().
+ */
+
+/* ---- Names used below ---- */
+
+#define BACTERIA_NUM_CHANNELS 10   /* F1..F8, Clear, NIR (see bacteria_channel_name) */
+#define BACTERIA_NUM_GAINS    11   /* gain index 0..10 = 0.5x, 1x, 2x, ... 512x */
+#define BACTERIA_NUM_POWERS   10   /* calibrated LED power steps: 10, 20, ... 100 % */
+
+typedef enum {
+    BACTERIA_LED_OFF = 0,
+    BACTERIA_LED_BLUE,             /* 470 nm bank */
+    BACTERIA_LED_AMBER             /* 593 nm bank */
+} bacteria_led_t;
+
+/* Channel name ("F1".."F8", "Clear", "NIR") and centre wavelength in nm (0 for Clear). */
+const char *bacteria_channel_name(int channel);
+int         bacteria_channel_nm(int channel);
+
+/* Gain name for a gain index 0..10: "0.5x", "1x", ... "512x". */
+const char *bacteria_gain_name(int gain_index);
+
+/* ---- Status snapshot (for telemetry) ---- */
+
+typedef struct {
+    bool sensor_found;
+    bool busy;                     /* a test or calibration is running */
+    bool testing;
+    bool calibrating;
+    int  calibration_progress;     /* 0..100 */
+    bool calibration_stored;       /* a calibration is saved in flash */
+    bool calibration_covers;       /* ... and covers the current gain and test power */
+    bacteria_led_t led;            /* LED on right now */
+    int  led_power_pct;            /* its power */
+    int  gain_index;               /* sensor gain now (0..10) */
+    int  test_power_pct;           /* LED power of the first run of a test */
+    int  full_scale;               /* largest possible reading (counts) */
+} bacteria_status_t;
+
+void bacteria_get_status(bacteria_status_t *status);
+
+/* ---- Live channel readings ---- */
+
+typedef struct {
+    uint16_t ch[BACTERIA_NUM_CHANNELS];         /* raw counts, 0..full_scale */
+    bool     saturated[BACTERIA_NUM_CHANNELS];  /* too bright to trust */
+    bacteria_led_t led;                         /* LED that was on during the reading */
+    int      led_power_pct;
+    int      gain_index;
+    int      full_scale;
+    const char *source;  /* "single" (bacteria_read_now), "test" or "calibration" */
+    const char *phase;   /* during a test / calibration: "dark1", "blue", "dark2", "amber";
+                            "" for a single reading */
+    uint32_t ms;         /* board time of the reading (millis) */
+} bacteria_reading_t;
+
+/* True (once) when a new reading arrived: single readings, and every phase of a test or
+   calibration (~8 per second while one runs). Only the newest is kept. */
+bool bacteria_get_reading(bacteria_reading_t *reading);
+
+/* Take one reading with the LEDs as they are now (use with bacteria_set_led). The result
+   arrives through bacteria_get_reading() (~0.1 s). False while a test / calibration runs. */
+bool bacteria_read_now(void);
+
+/* Blocking version: one reading, returned in *reading (~0.1 s). False if refused. */
+bool bacteria_run_reading(bacteria_reading_t *reading);
+
+/* ---- LED test ---- */
+
+/* Turn one LED bank on at power_pct (0..100) or both off (BACTERIA_LED_OFF). Refused (false)
+   while a test or calibration runs. Tests and calibrations turn the LEDs off first and always
+   use their own power, so an LED test never changes how tests measure. */
+bool bacteria_set_led(bacteria_led_t led, int power_pct);
+
+/* ---- Settings for diagnosis (kept until restart; the defaults are in section 2) ---- */
+
+/* Sensor gain index 0..10 (see bacteria_gain_name). Refused while busy. Tests at a gain the
+   calibration does not cover answer "no_cal_point". */
+bool bacteria_set_gain(int gain_index);
+
+/* LED power of the first run of a test, 10..100 %. Refused while busy. */
+bool bacteria_set_test_power(int power_pct);
+
+/* ---- Details of each run of a test (for the per-run view and the SD log) ---- */
+/* A test is 1 run, or 9 runs when it confirms a finding. Each run has its own answer; the
+   test's answer (bacteria_get_result) comes from all of them. */
+
+typedef struct {
+    int  run;                    /* 1 = first run, 2.. = confirmation runs */
+    int  runs_planned;           /* 1, or 9 once a confirmation started */
+    int  pass;                   /* 0 = first run, 1 / 2 = confirmation pass */
+    int  gain_index;
+    int  led_power_blue_pct;
+    int  led_power_amber_pct;
+    bool saturated;
+    uint16_t dark1[BACTERIA_NUM_CHANNELS];      /* averaged raw counts of each phase */
+    uint16_t blue[BACTERIA_NUM_CHANNELS];
+    uint16_t dark2[BACTERIA_NUM_CHANNELS];
+    uint16_t amber[BACTERIA_NUM_CHANNELS];
+    bacteria_answer_t answer;    /* what this run alone said */
+    const char *reason;          /* why this run was uncertain, "" otherwise (codes as above) */
+    bool calibrated;             /* the signals below are valid */
+    int  cyano_signal_pct;       /* cyanobacteria signal (rise over clean water) */
+    int  cyano_threshold_pct;
+    int  algae_signal_pct;       /* other-algae signal */
+    int  algae_threshold_pct;
+    int  pc_signal_pct;          /* phycocyanin band, reported only */
+    int  light_back_blue_pct;    /* light the sample sent back, percent of clean water */
+    int  light_back_amber_pct;
+    int  moving_blue_pct;        /* how much the light changed during the run (moving water) */
+    int  moving_amber_pct;
+    uint32_t ms;                 /* board time when the run finished */
+} bacteria_run_t;
+
+/* True (once) when a run of a test finished. Call it every loop during a test to see each
+   run; only the newest is kept. */
+bool bacteria_get_run(bacteria_run_t *run);
+
+/* ---- Calibration details (for the calibration grid on the Sensor page) ---- */
+
+typedef struct {
+    bool stored;                 /* a calibration is saved (false: the rest is empty) */
+    int  usable_blue;            /* usable points, out of 110 per LED */
+    int  usable_amber;
+    /* One text per gain index (row) with one letter per power step 10..100 % (column):
+       'o' usable, 's' saturated, 'a' light leak, 'w' too weak, 'u' unstable, '-' not measured.
+       During a calibration the rows fill in as it goes. */
+    char blue[BACTERIA_NUM_GAINS][BACTERIA_NUM_POWERS + 1];
+    char amber[BACTERIA_NUM_GAINS][BACTERIA_NUM_POWERS + 1];
+} bacteria_cal_summary_t;
+
+void bacteria_get_calibration_summary(bacteria_cal_summary_t *summary);
+
+typedef struct {
+    const char *status;          /* "ok", "saturated", "ambient_light", "weak", "unstable", "none" */
+    int  threshold_pct;          /* detection threshold at this point, 0 unless "ok" */
+    int16_t  blank[BACTERIA_NUM_CHANNELS];   /* clean-water level per channel */
+    uint16_t noise[BACTERIA_NUM_CHANNELS];   /* run-to-run noise per channel */
+} bacteria_cal_point_t;
+
+/* One point of the calibration: LED (BLUE or AMBER), gain index 0..10, power 10, 20 .. 100 %.
+   False for an invalid point. */
+bool bacteria_get_calibration_point(bacteria_led_t led, int gain_index, int power_pct,
+                                    bacteria_cal_point_t *point);
+
+/* Forget the stored calibration (also erases it from flash). Refused while busy. */
+bool bacteria_clear_calibration(void);
 
 #ifdef __cplusplus
 }

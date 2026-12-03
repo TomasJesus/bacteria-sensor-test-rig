@@ -52,6 +52,27 @@ Or blocking, in one line (your loop stops for 2–17 s): `bacteria_result_t r = 
 
 A full example is in `examples/boat_main.cpp`.
 
+## Companion app: Sensor page and telemetry (optional)
+
+Section **5. ADVANCED** of `BacteriaSensor.h` gives you the data and controls the companion
+app's Sensor page needs. You only pass the values on (Bluetooth, SD card); you don't need to
+understand them.
+
+| The app wants | You call |
+|---|---|
+| Sensor status for telemetry (busy, calibrated, LED, gain, calibration progress) | `bacteria_get_status(&s)` |
+| Live channel readings (single reads and every phase of a test / calibration) | `bacteria_get_reading(&r)` every loop |
+| Details of each run of a test | `bacteria_get_run(&run)` every loop |
+| LED test button | `bacteria_set_led(BACTERIA_LED_BLUE / _AMBER / _OFF, power)` |
+| Manual reading button | `bacteria_read_now()` (or blocking `bacteria_run_reading(&r)`) |
+| Test run / calibration buttons | `bacteria_start_test()` / `bacteria_start_calibration()` |
+| Change gain / test power for diagnosis | `bacteria_set_gain(i)` / `bacteria_set_test_power(pct)` |
+| Calibration grid and point details | `bacteria_get_calibration_summary(&sum)` / `bacteria_get_calibration_point(...)` |
+
+Everything is refused (returns `false`) while a test or calibration runs, so a button pressed at
+the wrong time does no harm. An LED test never changes how tests measure. A runnable example
+with all of it (Serial standing in for Bluetooth) is in `examples/sensor_page_main.cpp`.
+
 ## Good to know
 
 - **The sample must be still and dark** during a test: boat stopped, chamber closed. Moving

@@ -773,6 +773,203 @@ static void test_easy_calibration_non_blocking(void)
     TEST_ASSERT_TRUE(bacteria_is_calibrated());
 }
 
+/* ------------------------------------------------------------------ BacteriaSensor.h advanced */
+
+static void test_adv_led_test_and_single_reading(void)
+{
+    bacteria_status_t s;
+    bacteria_reading_t r;
+    TEST_ASSERT_TRUE(bacteria_begin());
+    TEST_ASSERT_TRUE(bacteria_set_led(BACTERIA_LED_BLUE, 50));
+    TEST_ASSERT_EQUAL(BS_LED_BLUE, fake.led);
+    TEST_ASSERT_EQUAL_UINT8(50, fake.duty);
+    bacteria_get_status(&s);
+    TEST_ASSERT_EQUAL(BACTERIA_LED_BLUE, s.led);
+    TEST_ASSERT_EQUAL_INT(50, s.led_power_pct);
+    TEST_ASSERT_EQUAL_INT(100, s.test_power_pct);    /* the LED test does not change tests */
+
+    TEST_ASSERT_TRUE(bacteria_run_reading(&r));
+    TEST_ASSERT_EQUAL_STRING("single", r.source);
+    TEST_ASSERT_EQUAL_STRING("", r.phase);
+    TEST_ASSERT_EQUAL(BACTERIA_LED_BLUE, r.led);
+    TEST_ASSERT_EQUAL_INT(50, r.led_power_pct);
+    TEST_ASSERT_EQUAL_INT(7, r.gain_index);
+    TEST_ASSERT_EQUAL_UINT16(2600, r.ch[2]);          /* F3: 5000 x 50 % + dark 100 */
+    TEST_ASSERT_FALSE(r.saturated[2]);
+    TEST_ASSERT_EQUAL_INT(18000, r.full_scale);
+
+    /* non-blocking: request, then it arrives through bacteria_get_reading() */
+    TEST_ASSERT_TRUE(bacteria_set_led(BACTERIA_LED_AMBER, 20));
+    TEST_ASSERT_TRUE(bacteria_read_now());
+    while (!bacteria_get_reading(&r)) { fake.now++; bacteria_update(); }
+    TEST_ASSERT_EQUAL(BACTERIA_LED_AMBER, r.led);
+    TEST_ASSERT_EQUAL_UINT16(1100, r.ch[5]);          /* F6: 5000 x 20 % + 100 */
+
+    TEST_ASSERT_TRUE(bacteria_set_led(BACTERIA_LED_OFF, 0));
+    TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
+    TEST_ASSERT_EQUAL_UINT8(100, bs_get_duty(BS_LED_BLUE));  /* test power is back */
+    TEST_ASSERT_EQUAL_UINT8(100, bs_get_duty(BS_LED_AMBER));
+}
+
+static void test_adv_refused_while_busy(void)
+{
+    bacteria_reading_t r;
+    easy_calibrate();
+    TEST_ASSERT_TRUE(bacteria_start_test());
+    TEST_ASSERT_FALSE(bacteria_set_led(BACTERIA_LED_BLUE, 50));
+    TEST_ASSERT_FALSE(bacteria_read_now());
+    TEST_ASSERT_FALSE(bacteria_run_reading(&r));
+    TEST_ASSERT_FALSE(bacteria_set_gain(8));
+    TEST_ASSERT_FALSE(bacteria_set_test_power(50));
+    TEST_ASSERT_FALSE(bacteria_clear_calibration());
+    TEST_ASSERT_TRUE(bacteria_is_calibrated());
+}
+
+static void test_adv_runs_and_readings_during_test(void)
+{
+    bacteria_run_t run, first;
+    bacteria_reading_t r;
+    bacteria_result_t res;
+    int runs = 0, readings = 0, i;
+    bool seen_amber = false;
+
+    easy_calibrate();
+    cyano_sample();
+    /* an LED test before the test: the test still uses its own power and turns the LED off */
+    TEST_ASSERT_TRUE(bacteria_set_led(BACTERIA_LED_AMBER, 20));
+    TEST_ASSERT_TRUE(bacteria_start_test());
+    for (i = 0; i < 60000 && !bacteria_get_result(&res); i++) {
+        fake.now++;
+        bacteria_update();
+        if (bacteria_get_reading(&r)) {
+            readings++;
+            TEST_ASSERT_EQUAL_STRING("test", r.source);
+            if (strcmp(r.phase, "amber") == 0) seen_amber = true;
+        }
+        if (bacteria_get_run(&run)) {
+            if (runs == 0) first = run;
+            runs++;
+        }
+    }
+    TEST_ASSERT_EQUAL(BACTERIA_CYANO_FOUND, res.answer);
+    TEST_ASSERT_EQUAL_INT(9, runs);
+    TEST_ASSERT_EQUAL_INT(4 * 9, readings);          /* 4 phases per run */
+    TEST_ASSERT_TRUE(seen_amber);
+
+    TEST_ASSERT_EQUAL_INT(1, first.run);
+    TEST_ASSERT_EQUAL_INT(0, first.pass);
+    TEST_ASSERT_EQUAL_INT(100, first.led_power_blue_pct);  /* test power, not the LED test's */
+    TEST_ASSERT_EQUAL(BACTERIA_CYANO_FOUND, first.answer);
+
+    TEST_ASSERT_EQUAL_INT(9, run.run);
+    TEST_ASSERT_EQUAL_INT(9, run.runs_planned);
+    TEST_ASSERT_EQUAL_INT(2, run.pass);
+    TEST_ASSERT_EQUAL_INT(30, run.led_power_amber_pct); /* the sweep ends at 30 % */
+    TEST_ASSERT_TRUE(run.calibrated);
+    TEST_ASSERT_EQUAL_INT(200, run.cyano_signal_pct);
+    TEST_ASSERT_EQUAL_INT(100, run.cyano_threshold_pct);
+    TEST_ASSERT_EQUAL_INT(60, run.pc_signal_pct);
+    TEST_ASSERT_EQUAL_INT(100, run.light_back_amber_pct);
+    TEST_ASSERT_EQUAL_INT(0, run.moving_amber_pct);
+    TEST_ASSERT_EQUAL_STRING("", run.reason);
+    TEST_ASSERT_TRUE(run.amber[5] > run.dark2[5]);    /* F6 lit by amber */
+    TEST_ASSERT_EQUAL(BS_LED_OFF, fake.led);
+}
+
+static void test_adv_gain_and_test_power(void)
+{
+    bacteria_status_t s;
+    bacteria_run_t run;
+    bacteria_result_t res;
+    easy_calibrate();
+    TEST_ASSERT_TRUE(bacteria_set_gain(8));              /* 128x */
+    TEST_ASSERT_TRUE(bacteria_set_test_power(50));
+    TEST_ASSERT_FALSE(bacteria_set_gain(11));
+    TEST_ASSERT_FALSE(bacteria_set_test_power(5));
+    bacteria_get_status(&s);
+    TEST_ASSERT_EQUAL_INT(8, s.gain_index);
+    TEST_ASSERT_EQUAL_INT(50, s.test_power_pct);
+    TEST_ASSERT_TRUE(s.calibration_covers);
+    TEST_ASSERT_EQUAL_UINT8(8, fake.gain_index);
+
+    res = bacteria_run_test();
+    TEST_ASSERT_EQUAL(BACTERIA_NO_CYANO, res.answer);
+    TEST_ASSERT_TRUE(bacteria_get_run(&run));
+    TEST_ASSERT_EQUAL_INT(8, run.gain_index);
+    TEST_ASSERT_EQUAL_INT(50, run.led_power_blue_pct);
+
+    TEST_ASSERT_TRUE(bacteria_set_gain(10));             /* 512x: 50 % saturates in the fake */
+    TEST_ASSERT_FALSE(bacteria_is_calibrated());
+}
+
+static void test_adv_calibration_details(void)
+{
+    bacteria_cal_summary_t sum;
+    bacteria_cal_point_t pt;
+    easy_calibrate();
+    bacteria_get_calibration_summary(&sum);
+    TEST_ASSERT_TRUE(sum.stored);
+    TEST_ASSERT_EQUAL_STRING("wwwwwwwooo", sum.blue[0]);
+    TEST_ASSERT_EQUAL_STRING("oooooossss", sum.blue[9]);
+    TEST_ASSERT_EQUAL_STRING("ooosssssss", sum.amber[10]);
+    TEST_ASSERT_EQUAL_INT(88, sum.usable_blue);
+
+    TEST_ASSERT_TRUE(bacteria_get_calibration_point(BACTERIA_LED_BLUE, 7, 50, &pt));
+    TEST_ASSERT_EQUAL_STRING("ok", pt.status);
+    TEST_ASSERT_EQUAL_INT(40, pt.threshold_pct);
+    TEST_ASSERT_EQUAL_INT16(500, pt.blank[7]);           /* F8 under blue */
+    TEST_ASSERT_TRUE(bacteria_get_calibration_point(BACTERIA_LED_AMBER, 7, 50, &pt));
+    TEST_ASSERT_EQUAL_INT(100, pt.threshold_pct);
+    TEST_ASSERT_TRUE(bacteria_get_calibration_point(BACTERIA_LED_BLUE, 10, 100, &pt));
+    TEST_ASSERT_EQUAL_STRING("saturated", pt.status);
+    TEST_ASSERT_EQUAL_INT(0, pt.threshold_pct);
+    TEST_ASSERT_FALSE(bacteria_get_calibration_point(BACTERIA_LED_BLUE, 7, 55, &pt));
+    TEST_ASSERT_FALSE(bacteria_get_calibration_point(BACTERIA_LED_OFF, 7, 50, &pt));
+    TEST_ASSERT_FALSE(bacteria_get_calibration_point(BACTERIA_LED_BLUE, 11, 50, &pt));
+
+    TEST_ASSERT_TRUE(bacteria_clear_calibration());
+    bacteria_get_calibration_summary(&sum);
+    TEST_ASSERT_FALSE(sum.stored);
+    TEST_ASSERT_FALSE(bacteria_is_calibrated());
+}
+
+static void test_adv_calibration_live_data(void)
+{
+    bacteria_reading_t r;
+    bacteria_cal_summary_t sum;
+    bacteria_status_t s;
+    bool passed = false, seen_cal_reading = false;
+    int i;
+    TEST_ASSERT_TRUE(bacteria_begin());
+    TEST_ASSERT_TRUE(bacteria_start_calibration());
+    for (i = 0; i < 600000 && !bacteria_get_calibration_result(&passed); i++) {
+        fake.now++;
+        bacteria_update();
+        if (bacteria_get_reading(&r) && strcmp(r.source, "calibration") == 0) seen_cal_reading = true;
+        if (i == 20000) {                                 /* part way: rows filling in */
+            bacteria_get_status(&s);
+            TEST_ASSERT_TRUE(s.calibrating);
+            TEST_ASSERT_TRUE(s.calibration_progress > 0 && s.calibration_progress < 100);
+            bacteria_get_calibration_summary(&sum);
+            TEST_ASSERT_EQUAL_CHAR('w', sum.blue[0][0]);  /* measured already */
+            TEST_ASSERT_EQUAL_CHAR('-', sum.blue[10][0]); /* not yet */
+        }
+    }
+    TEST_ASSERT_TRUE(passed);
+    TEST_ASSERT_TRUE(seen_cal_reading);
+}
+
+static void test_adv_names(void)
+{
+    TEST_ASSERT_EQUAL_STRING("F8", bacteria_channel_name(7));
+    TEST_ASSERT_EQUAL_INT(680, bacteria_channel_nm(7));
+    TEST_ASSERT_EQUAL_STRING("Clear", bacteria_channel_name(8));
+    TEST_ASSERT_EQUAL_STRING("?", bacteria_channel_name(10));
+    TEST_ASSERT_EQUAL_STRING("64x", bacteria_gain_name(7));
+    TEST_ASSERT_EQUAL_STRING("0.5x", bacteria_gain_name(0));
+    TEST_ASSERT_EQUAL_STRING("?", bacteria_gain_name(11));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -823,5 +1020,12 @@ int main(void)
     RUN_TEST(test_easy_sensor_lost_during_test);
     RUN_TEST(test_easy_stop);
     RUN_TEST(test_easy_calibration_non_blocking);
+    RUN_TEST(test_adv_led_test_and_single_reading);
+    RUN_TEST(test_adv_refused_while_busy);
+    RUN_TEST(test_adv_runs_and_readings_during_test);
+    RUN_TEST(test_adv_gain_and_test_power);
+    RUN_TEST(test_adv_calibration_details);
+    RUN_TEST(test_adv_calibration_live_data);
+    RUN_TEST(test_adv_names);
     return UNITY_END();
 }

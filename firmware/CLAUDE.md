@@ -12,8 +12,11 @@
   `library.properties` (pulls in Adafruit AS7341), `README.md` for the boat team,
   `examples/boat_main.cpp`.
   - `src/BacteriaSensor.h`: the one file the boat uses: settings (pins, LED polarity, I2C, PWM,
-    gain / power, all `#ifndef` so the bench overrides them in platformio.ini) and the easy
-    functions. `src/BacteriaSensor.c`: those functions, a thin portable wrapper (no algorithm).
+    gain / power, all `#ifndef` so the bench overrides them in platformio.ini), the easy
+    functions (sections 1-4) and the advanced ones for the companion app's Sensor page
+    (section 5: status, live readings, per-run details, LED test, manual reading, gain / test
+    power, calibration grid). `src/BacteriaSensor.c`: a thin portable wrapper (no algorithm).
+    `examples/`: `boat_main.cpp`, `sensor_page_main.cpp`.
   - `src/internal/`: PORTABLE module, plain C. `bs_sensor` (LEDs, readings, test sequence
     state machine, confirmation sweep over LED duty, calibration runs, flash record),
     `bs_detect` (pure analysis + decision on channel ratios), `bs_cal` (pure calibration maths
